@@ -330,11 +330,15 @@ let _pendingFileStart = null; // 接收队列：正在接收时暂存下一个�
 let _pendingFileQueue = [];    // 接收队列数组（支持多文件排队）
 
 // 文件发送滑动窗口状态
-let sendWindow = new Map();  // seq → { data: Uint8Array, retries, timer }
+let sendWindow = new Map();  // seq → { data: Uint8Array, retries, timer, lastNackAt }
 let nextSendSeq = 0;
 let windowSize = 16;          // 滑动窗口大小（按实测吞吐自适应）
 let sentAckSize = 0;         // 已确认字节数（用于进度条）
 let _rejectSend = null;      // 当前发送 Promise 的 reject，用于重试耗尽时通知
+let _lastAckedSeq = -1;      // 发送端已累计确认的最大 seq
+let _pendingChunks = [];     // 已从文件读出、等待进入窗口的分片
+let _windowWaiters = [];     // 等待窗口空位的 pump 协程
+let _rto = 1200;             // 自适应重传超时（毫秒），由 RTT 推导
 let _roomId = null;          // 当前连接的房间号，用于自动重连
 let _isCreator = false;      // 是否创建者（影响重连策略）
 let _reconnectAttempts = 0;
@@ -353,6 +357,9 @@ let fileQueueIdCounter = 0;
 let CHUNK_SIZE = 16000;        // 分片大小（< PeerJS chunkedMTU 16300，避免二次拆分）
 const MIN_WINDOW = 8;          // 滑动窗口下限
 const MAX_WINDOW = 64;         // 滑动窗口上限
+const MAX_CHUNK_RETRIES = 6;   // 静默超时重传上限（NACK 触发的快速重传不计入）
+const MAX_NACK_SEQS = 32;      // 单次反馈最多携带的缺口数量
+const ACK_FEEDBACK_MS = 60;    // 接收端反馈最小间隔
 const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024; // 10GB
 
 // ==================== 二进制帧协议 ====================
@@ -608,30 +615,62 @@ function setupConnection(connection) {
                 case 'file-end': if (fileTransferState.receiving) handleFileComplete(); break;
                 case 'file-error':
                     addLog(`⚠️ 对方文件传输出错: ${msg.reason}`, 'error');
+                    if (fileTransferState.useStream && fileTransferState.writable) {
+                        try { fileTransferState.writable.abort(); } catch (e) {}
+                        fileTransferState.writable = null;
+                        fileTransferState.useStream = false;
+                    }
+                    const failedOpfs = fileTransferState._opfsName;
+                    if (failedOpfs) {
+                        setTimeout(async () => {
+                            try { await (await navigator.storage.getDirectory()).removeEntry(failedOpfs); } catch (e) {}
+                        }, 0);
+                    }
+                    fileTransferState._opfsHandle = null;
+                    fileTransferState._opfsName = null;
                     fileTransferState.receiving = false;
                     document.getElementById('receivingCard').style.display = 'none';
                     break;
                 case 'chunk-ack-batch': {
                     const lastSeq = msg.lastSeq;
-                    for (const [seq, entry] of sendWindow) {
-                        if (seq <= lastSeq) { clearTimeout(entry.timer); sendWindow.delete(seq); sentAckSize += entry.data.length; }
+                    if (typeof lastSeq === 'number' && lastSeq > _lastAckedSeq) {
+                        for (const [seq, entry] of sendWindow) {
+                            if (seq <= lastSeq) {
+                                clearTimeout(entry.timer);
+                                clearTimeout(entry.resendTimer);
+                                sendWindow.delete(seq);
+                                sentAckSize += entry.data.length;
+                            }
+                        }
+                        _lastAckedSeq = lastSeq;
+                        wakeWindowWaiters();
+                        // 统计实测吞吐（1 秒窗口），用于自适应滑动窗口
+                        const now = Date.now();
+                        if (!_ackWindowStart) { _ackWindowStart = now; _ackWindowBytes = sentAckSize; }
+                        if (now - _ackWindowStart >= 1000) {
+                            const rate = (sentAckSize - _ackWindowBytes) / ((now - _ackWindowStart) / 1000);
+                            if (rate > 0) _transferAckRate = rate;
+                            _ackWindowBytes = sentAckSize;
+                            _ackWindowStart = now;
+                            updateTransferWindow();
+                        }
                     }
-                    // 统计实测吞吐（2 秒窗口），用于自适应滑动窗口
-                    const now = Date.now();
-                    if (!_ackWindowStart) { _ackWindowStart = now; _ackWindowBytes = sentAckSize; }
-                    if (now - _ackWindowStart >= 2000) {
-                        const rate = (sentAckSize - _ackWindowBytes) / ((now - _ackWindowStart) / 1000);
-                        if (rate > 0) _transferAckRate = rate;
-                        _ackWindowBytes = sentAckSize;
-                        _ackWindowStart = now;
-                        updateTransferWindow();
+                    if (Array.isArray(msg.missing) && msg.missing.length) {
+                        for (const seq of msg.missing) requestResend(seq, 120);
                     }
                     break;
                 }
-                case 'chunk-nack': tryResendChunk(msg.seq); break;
+                case 'chunk-nack': {
+                    if (Array.isArray(msg.seqs) && msg.seqs.length) {
+                        for (const seq of msg.seqs) requestResend(seq, 120);
+                    } else {
+                        requestResend(msg.seq, 120);
+                    }
+                    break;
+                }
                 case 'file-resume':
                     if (_activeTransfer && (!msg.fileId || msg.fileId === _activeTransfer.fileId)) {
-                        resendFrom((msg.lastSeq || 0) + 1);
+                        resendFrom((msg.lastSeq || -1) + 1);
                     }
                     break;
                 case 'ping':
@@ -665,17 +704,15 @@ function setupConnection(connection) {
         document.getElementById('voiceBtn').disabled = true;
         document.getElementById('voiceMsgBtn').disabled = true;
         // 清空队列，停止发送
-        if (window._transferTimeout) { clearTimeout(window._transferTimeout); window._transferTimeout = null; }
-        if (window._transferRttTimer) { clearInterval(window._transferRttTimer); window._transferRttTimer = null; }
+        _cleanupTransferTimers();
         _activeTransfer = null;
+        _pendingChunks = [];
+        sendWindow.clear();
         fileQueue = [];
         isFileSendingActive = false;
         updateFileQueueUI();
         fileTransferState.sending = false;
         fileTransferState.receiving = false;
-        // 清理滑动窗口
-        for (const entry of sendWindow.values()) clearTimeout(entry.timer);
-        sendWindow.clear();
         // 停止语音录制
         if (mediaRecorder && mediaRecorder.state === 'recording') {
             clearTimeout(recordingTimer); mediaRecorder.stop();
@@ -905,11 +942,10 @@ async function processFileQueue() {
 function cancelCurrentTransfer() {
     if (!fileTransferState.sending) return;
     fileTransferState.sending = false;
-    if (window._transferTimeout) { clearTimeout(window._transferTimeout); window._transferTimeout = null; }
-    if (window._transferRttTimer) { clearInterval(window._transferRttTimer); window._transferRttTimer = null; }
-    _activeTransfer = null;
-    for (const entry of sendWindow.values()) clearTimeout(entry.timer);
+    _cleanupTransferTimers();
     sendWindow.clear();
+    _pendingChunks = [];
+    _activeTransfer = null;
     if (_rejectSend) { _rejectSend(new Error('用户取消')); _rejectSend = null; }
     try { conn.send(JSON.stringify({ type: 'file-error', reason: '发送端取消传输' })); } catch(e) {}
     addLog('已取消当前文件传输', 'system');
@@ -974,26 +1010,84 @@ function toArrayBuffer(data) {
     return null;
 }
 
+function wakeWindowWaiters() {
+    const waiters = _windowWaiters.splice(0);
+    for (const fn of waiters) fn();
+}
+
+function waitForWindowSlot() {
+    return new Promise(resolve => {
+        _windowWaiters.push(resolve);
+        // 兜底轮询：即使 ACK 丢失也不会永久阻塞
+        setTimeout(() => {
+            const i = _windowWaiters.indexOf(resolve);
+            if (i >= 0) { _windowWaiters.splice(i, 1); resolve(); }
+        }, 30);
+    });
+}
+
+function _sendChunkWithData(seq, data) {
+    if (!isConnected || !conn || conn.open !== true) return false;
+    try { conn.send(buildChunkPacket(seq, data)); return true; } catch (e) { return false; }
+}
+
+function _sendChunkNow(seq) {
+    const entry = sendWindow.get(seq);
+    return entry ? _sendChunkWithData(seq, entry.data) : false;
+}
+
+function _cleanupTransferTimers() {
+    if (window._transferTimeout) { clearInterval(window._transferTimeout); window._transferTimeout = null; }
+    if (window._transferRttTimer) { clearInterval(window._transferRttTimer); window._transferRttTimer = null; }
+    for (const entry of sendWindow.values()) {
+        clearTimeout(entry.timer);
+        clearTimeout(entry.resendTimer);
+    }
+    wakeWindowWaiters();
+}
+
+function _failTransfer(reason, logMsg) {
+    if (!fileTransferState.sending) return;
+    fileTransferState.sending = false;
+    _cleanupTransferTimers();
+    sendWindow.clear();
+    _pendingChunks = [];
+    _activeTransfer = null;
+    try { conn.send(JSON.stringify({ type: 'file-error', reason })); } catch (e) {}
+    if (logMsg) addLog(logMsg, 'error');
+    if (_rejectSend) { _rejectSend(new Error(reason)); _rejectSend = null; }
+}
+
+// 静默超时才计入失败次数：RTO 内没有任何反馈才视为一次失败
 function tryResendChunk(seq) {
     const entry = sendWindow.get(seq);
-    if (!entry) return;
+    if (!entry || !fileTransferState.sending) return;
     clearTimeout(entry.timer);
+    clearTimeout(entry.resendTimer);
     entry.retries++;
-    if (entry.retries > 5) {
-        sendWindow.delete(seq);
-        addLog(`分片 ${seq} 重传超限，文件传输失败`, 'error');
-        fileTransferState.sending = false;
-        try { conn.send(JSON.stringify({ type: 'file-error', reason: '分片重传超过限制' })); } catch(e) {}
-        if (_rejectSend) { _rejectSend(new Error('重传超限')); _rejectSend = null; }
+    if (entry.retries > MAX_CHUNK_RETRIES) {
+        _failTransfer('分片重传超过限制', `分片 ${seq} 重传超限，文件传输失败`);
         return;
     }
-    const delay = Math.min(1000 * Math.pow(2, entry.retries - 1), 8000);
-    setTimeout(() => {
-        if (sendWindow.has(seq) && isConnected && conn?.open) {
-            try { conn.send(buildChunkPacket(seq, entry.data)); } catch (e) {}
-            entry.timer = setTimeout(() => tryResendChunk(seq), 3000);
-        }
-    }, delay);
+    const delay = Math.min(_rto * Math.pow(2, entry.retries - 1), 8000);
+    entry.timer = setTimeout(() => {
+        if (sendWindow.has(seq)) tryResendChunk(seq);
+    }, _sendChunkNow(seq) ? delay : 500);
+}
+
+// 接收端显式 NACK：立即重传，不计入静默失败次数；节流并去重，避免 NACK 洪泛
+function requestResend(seq, throttleMs) {
+    const entry = sendWindow.get(seq);
+    if (!entry || !fileTransferState.sending) return;
+    const now = Date.now();
+    if (throttleMs && now - (entry.lastNackAt || 0) < throttleMs) return;
+    entry.lastNackAt = now;
+    entry.nackResends = (entry.nackResends || 0) + 1;
+    if (entry.nackResends > 24) { tryResendChunk(seq); return; }
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+        if (sendWindow.has(seq)) tryResendChunk(seq);
+    }, _sendChunkNow(seq) ? _rto : 500);
 }
 
 // 发送侧背压检测：PeerJS 内部缓冲（消息条数）或底层 DataChannel 积压过多时暂停
@@ -1005,8 +1099,9 @@ function isBackpressured() {
     return false;
 }
 
-// 依据实测吞吐与 RTT 自适应滑动窗口（BDP / 分片大小）
+// 依据实测吞吐与 RTT 自适应滑动窗口（BDP / 分片大小）和重传超时
 function updateTransferWindow() {
+    if (_transferRtt > 0) _rto = Math.max(600, Math.min(4000, Math.round(_transferRtt * 4000)));
     if (!_transferAckRate || !_transferRtt) return;
     const bdp = _transferAckRate * _transferRtt;
     let desired = Math.round(bdp / CHUNK_SIZE);
@@ -1015,36 +1110,45 @@ function updateTransferWindow() {
     windowSize = desired;
 }
 
-// 断点续传：从指定 seq 重新读取并补发分片（受窗口与背压约束，避免一次性灌满）
+// 断点续传：优先重发窗口内分片；只有请求区间已滑出窗口才受控重读文件
 async function resendFrom(seq) {
     const ctx = _activeTransfer;
-    if (!ctx || !ctx.file) return;
+    if (!ctx || !ctx.file || !fileTransferState.sending) return;
     const { file, chunkSize } = ctx;
+    const totalChunks = Math.ceil(file.size / chunkSize);
+    if (seq < 0 || seq >= totalChunks) return;
+    addLog(`↻ 收到补发请求，自 #${seq} 续传`, 'system');
+
+    let resent = 0;
+    for (const [s] of sendWindow) {
+        if (s >= seq && s < seq + windowSize) { requestResend(s, 0); resent++; }
+    }
+    if (resent > 0) return;
+    if (seq >= nextSendSeq - windowSize) return; // 尚未发送或即将发送，pump 会覆盖
+
+    const seen = new Set([...sendWindow.keys(), ..._pendingChunks.map(c => c.seq)]);
     const startOffset = seq * chunkSize;
     if (startOffset >= file.size) return;
-    const totalChunks = Math.ceil(file.size / chunkSize);
-    addLog(`↻ 收到补发请求，自 #${seq} 续传`, 'system');
     const reader = file.slice(startOffset, file.size).stream().getReader();
     let index = seq;
     try {
-        while (fileTransferState.sending && index < totalChunks) {
+        while (fileTransferState.sending && index < totalChunks && index < seq + windowSize) {
             while (fileTransferState.sending && (sendWindow.size >= windowSize || isBackpressured())) {
-                await new Promise(r => setTimeout(r, 50));
+                await waitForWindowSlot();
             }
-            if (!fileTransferState.sending || !isConnected || !conn || conn.open !== true) break;
+            if (!fileTransferState.sending) break;
             const { done, value } = await reader.read();
             if (done) break;
             const raw = value.buffer ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : value;
-            for (let off = 0; off < raw.length && index < totalChunks; off += chunkSize) {
-                const end = Math.min(off + chunkSize, raw.length);
-                const data = new Uint8Array(raw.slice(off, end));
-                try { conn.send(buildChunkPacket(index, data)); } catch (e) { break; }
-                if (!sendWindow.has(index)) {
-                    sendWindow.set(index, {
-                        data, retries: 0,
-                        timer: setTimeout(() => tryResendChunk(index), 3000)
-                    });
-                }
+            for (let off = 0; off < raw.length && index < totalChunks && index < seq + windowSize; off += chunkSize) {
+                if (seen.has(index)) { index++; continue; }
+                const data = new Uint8Array(raw.slice(off, Math.min(off + chunkSize, raw.length)));
+                if (!_sendChunkWithData(index, data)) break;
+                sendWindow.set(index, {
+                    data, retries: 0, lastNackAt: 0, nackResends: 0,
+                    timer: setTimeout(() => tryResendChunk(index), _rto)
+                });
+                seen.add(index);
                 index++;
             }
         }
@@ -1062,6 +1166,13 @@ async function sendFileViaP2P(file) {
 
         fileTransferState.sending = true;
         _rejectSend = reject;
+        sendWindow.clear();
+        _pendingChunks = [];
+        _windowWaiters = [];
+        _lastAckedSeq = -1;
+        sentAckSize = 0;
+        nextSendSeq = 0;
+        _rto = 1200;
         document.getElementById('sendProgress').classList.remove('hidden');
         updateSendProgress(0);
 
@@ -1087,47 +1198,40 @@ async function sendFileViaP2P(file) {
             info: { name: file.name, size: file.size, type: file.type, chunks: estimatedChunks, chunkSize, fileId }
         }));
 
-        sendWindow.clear();
-        nextSendSeq = 0;
-        sentAckSize = 0;
         _activeTransfer = { fileId, file, chunkSize, startedAt: Date.now() };
 
         // 传输停滞保护：60 秒无任何进展即判定失败
         let lastProgressAt = Date.now();
         let transferTimeout = setInterval(() => {
             if (fileTransferState.sending && Date.now() - lastProgressAt > 60000) {
-                fileTransferState.sending = false;
-                clearInterval(transferTimeout);
-                if (window._transferRttTimer) { clearInterval(window._transferRttTimer); window._transferRttTimer = null; }
-                try { conn.send(JSON.stringify({ type: 'file-error', reason: '传输停滞（60s 无进展）' })); } catch (e) {}
-                if (_rejectSend) { _rejectSend(new Error('传输停滞')); _rejectSend = null; }
+                _failTransfer('传输停滞（60s 无进展）', '❌ 传输停滞（60s 无进展）');
             }
         }, 5000);
         window._transferTimeout = transferTimeout;
 
-        // 传输期间定期探测 RTT（用于自适应窗口大小）
+        // 传输期间定期探测 RTT（用于自适应窗口与重传超时）
         const rttTimer = setInterval(() => {
             if (fileTransferState.sending && conn && conn.open === true) {
                 try { conn.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (e) {}
             }
-        }, 5000);
+        }, 2000);
         window._transferRttTimer = rttTimer;
 
         let lastProgress = -1;
+        let lastProgressReport = 0;
         const stream = file.stream();
         const reader = stream.getReader();
-        const pending = [];
         let fileDone = false;
 
         async function readMore() {
-            while (pending.length < windowSize && !fileDone) {
+            while (_pendingChunks.length < windowSize * 2 && !fileDone) {
                 const { done, value } = await reader.read();
                 if (done) { fileDone = true; break; }
                 // 正确提取视图中的实际字节（value 可能是共享缓冲池的视图）
                 const raw = value.buffer ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : value;
                 for (let off = 0; off < raw.length; off += chunkSize) {
                     const end = Math.min(off + chunkSize, raw.length);
-                    pending.push({ seq: nextSendSeq++, data: new Uint8Array(raw.slice(off, end)) });
+                    _pendingChunks.push({ seq: nextSendSeq++, data: new Uint8Array(raw.slice(off, end)) });
                 }
             }
         }
@@ -1135,62 +1239,65 @@ async function sendFileViaP2P(file) {
         await readMore();
 
         async function pump() {
-            if (!isConnected || !fileTransferState.sending || !conn?.open) {
-                if (fileTransferState.sending) {
+            while (fileTransferState.sending) {
+                if (!isConnected || !conn || conn.open !== true) {
+                    _failTransfer('连接已断开');
+                    return;
+                }
+
+                // 背压：底层缓冲积压时短暂等待，避免内存膨胀
+                if (isBackpressured()) {
+                    await new Promise(r => setTimeout(r, 20));
+                    continue;
+                }
+
+                // 填满滑动窗口后立即发送，不再固定 50ms 轮询
+                while (_pendingChunks.length > 0 && sendWindow.size < windowSize) {
+                    const chunk = _pendingChunks.shift();
+                    if (!_sendChunkWithData(chunk.seq, chunk.data)) break;
+                    sendWindow.set(chunk.seq, {
+                        data: chunk.data, retries: 0, lastNackAt: 0, nackResends: 0,
+                        timer: setTimeout(() => tryResendChunk(chunk.seq), _rto)
+                    });
+                    if (_pendingChunks.length < windowSize) await readMore();
+                }
+
+                // 进度汇报（按已确认字节计算，避免提前 100%）
+                const pct = file.size > 0 ? Math.round((sentAckSize / file.size) * 100) : 0;
+                const nowTs = Date.now();
+                if (pct > lastProgress + 1 && nowTs - lastProgressReport >= 100) {
+                    updateSendProgress(pct);
+                    try { conn.send(JSON.stringify({ type: 'file-progress', percent: pct })); } catch (e) {}
+                    lastProgress = pct;
+                    lastProgressReport = nowTs;
+                }
+                if (sentAckSize > 0) lastProgressAt = nowTs;
+
+                // 完成条件：文件读完 + 窗口清空
+                if (fileDone && _pendingChunks.length === 0 && sendWindow.size === 0) {
+                    _cleanupTransferTimers();
+                    conn.send(JSON.stringify({ type: 'file-end' }));
+                    updateSendProgress(100);
+                    addLog(`文件 "${file.name}" 发送完成`, 'success');
                     fileTransferState.sending = false;
-                    if (window._transferTimeout) { clearInterval(window._transferTimeout); window._transferTimeout = null; }
-                    reject(new Error('连接已断开'));
+                    _activeTransfer = null;
+                    updateFileQueueUI();
+                    if (fileQueue.length === 0) {
+                        setTimeout(() => document.getElementById('sendProgress').classList.add('hidden'), 2000);
+                    }
+                    resolve();
+                    return;
                 }
-                return;
-            }
 
-            // 背压：底层缓冲积压时暂停发送，避免内存膨胀
-            if (isBackpressured()) {
-                setTimeout(pump, 100);
-                return;
-            }
-
-            // 填充滑动窗口并发送
-            while (pending.length > 0 && sendWindow.size < windowSize) {
-                const chunk = pending.shift();
-                try { conn.send(buildChunkPacket(chunk.seq, chunk.data)); } catch (e) { /* 暂时忽略 */ }
-                sendWindow.set(chunk.seq, {
-                    data: chunk.data, retries: 0,
-                    timer: setTimeout(() => tryResendChunk(chunk.seq), 3000)
-                });
-                await readMore();
-            }
-
-            // 进度汇报（按已确认字节计算，避免提前 100%）
-            const pct = file.size > 0 ? Math.round((sentAckSize / file.size) * 100) : 0;
-            if (pct > lastProgress + 1) {
-                updateSendProgress(pct);
-                conn.send(JSON.stringify({ type: 'file-progress', percent: pct }));
-                lastProgress = pct;
-            }
-            if (sentAckSize > 0) lastProgressAt = Date.now();
-
-            // 完成条件：文件读完 + 窗口清空
-            if (fileDone && pending.length === 0 && sendWindow.size === 0) {
-                if (window._transferTimeout) { clearInterval(window._transferTimeout); window._transferTimeout = null; }
-                if (window._transferRttTimer) { clearInterval(window._transferRttTimer); window._transferRttTimer = null; }
-                conn.send(JSON.stringify({ type: 'file-end' }));
-                updateSendProgress(100);
-                addLog(`文件 "${file.name}" 发送完成`, 'success');
-                fileTransferState.sending = false;
-                _activeTransfer = null;
-                updateFileQueueUI();
-                if (fileQueue.length === 0) {
-                    setTimeout(() => document.getElementById('sendProgress').classList.add('hidden'), 2000);
+                if (_pendingChunks.length === 0 || sendWindow.size >= windowSize) {
+                    await waitForWindowSlot();
+                } else {
+                    await new Promise(r => setTimeout(r, 5));
                 }
-                resolve();
-                return;
             }
-
-            setTimeout(pump, 50);
         }
 
-        pump();
+        pump().catch(e => _failTransfer('传输异常', `❌ 传输异常: ${e.message}`));
     });
 }
 
@@ -1211,7 +1318,22 @@ function uint8ArrayToBase64(u8a) {
 // 接收文件开始
 // 断点续传：保留最近一次未完成文件的分片（按 fileId 索引）
 let _partialReceive = null;   // { fileId, chunks: Map, count, size, lastSeq }
-const MAX_PARTIAL_CHUNKS = 512;
+const MAX_PARTIAL_CHUNKS = 2048;
+
+// 切换流式写入前，把已累计连续的分片按序落盘；乱序分片仍留在 Map 中
+async function _flushBufferedChunks(writeFn) {
+    while (true) {
+        const seqs = [...fileTransferState.receivedChunks.keys()]
+            .filter(s => s <= fileTransferState._lastCumulAck)
+            .sort((a, b) => a - b);
+        if (!seqs.length) break;
+        for (const seq of seqs) {
+            await writeFn(fileTransferState.receivedChunks.get(seq));
+            fileTransferState.receivedChunks.delete(seq);
+        }
+    }
+    fileTransferState._nextStreamSeq = fileTransferState._lastCumulAck + 1;
+}
 
 // 文件标识：同名同大小同修改时间视为同一文件，便于断点续传
 function fileIdOf(file) {
@@ -1239,8 +1361,11 @@ async function handleFileStart(info) {
     fileTransferState._nextStreamSeq = 0;
     fileTransferState._chunkSize = info.chunkSize || CHUNK_SIZE;
     fileTransferState._nackAt = 0;
+    fileTransferState._lastFeedbackAt = 0;
     fileTransferState.useStream = false;
     fileTransferState.writable = null;
+    fileTransferState._opfsHandle = null;
+    fileTransferState._opfsName = null;
     fileTransferState.useAndroidStream = false;
     lastUIUpdate = 0;
 
@@ -1263,13 +1388,8 @@ async function handleFileStart(info) {
     if (typeof Android !== 'undefined' && Android.startFileSave) {
         try {
             Android.startFileSave(sanitizeName(info.name));
+            await _flushBufferedChunks(data => Android.appendFileChunk(uint8ArrayToBase64(data)));
             fileTransferState.useAndroidStream = true;
-            // 将对话框打开前已到达的 Map 数据写入流
-            const sortedSeqs = [...fileTransferState.receivedChunks.keys()].sort((a, b) => a - b);
-            for (const seq of sortedSeqs) {
-                Android.appendFileChunk(uint8ArrayToBase64(fileTransferState.receivedChunks.get(seq)));
-            }
-            fileTransferState.receivedChunks.clear();
             addLog('📁 已启用 APK 流式写入', 'system');
             return;
         } catch (e) {
@@ -1285,18 +1405,64 @@ async function handleFileStart(info) {
             suggestedName: sanitizeName(info.name),
             types: [{ description: 'File', accept: { 'application/octet-stream': ['.' + ext] } }]
         });
-        fileTransferState.writable = await handle.createWritable();
+        const writable = await handle.createWritable();
+        fileTransferState.writable = writable;
+        await _flushBufferedChunks(data => writable.write(data));
         fileTransferState.useStream = true;
-        // 将对话框打开前已到达的 Map 数据写入流
-        const sortedSeqs = [...fileTransferState.receivedChunks.keys()].sort((a, b) => a - b);
-        for (const seq of sortedSeqs) {
-            await fileTransferState.writable.write(fileTransferState.receivedChunks.get(seq));
-        }
-        fileTransferState.receivedChunks.clear(); // 释放内存
         addLog('📁 已启用流式写入磁盘', 'system');
     } catch (e) {
-        // 用户取消或 API 不支持 → 保持 Map 降级
+        // 用户取消或 API 不支持 → 尝试 OPFS 流式落盘，避免大文件全部驻留内存
+        try {
+            if (navigator.storage && navigator.storage.getDirectory) {
+                const root = await navigator.storage.getDirectory();
+                const storeName = `${sanitizeName(info.name)}.${Date.now()}`;
+                const handle = await root.getFileHandle(storeName, { create: true });
+                const writable = await handle.createWritable();
+                fileTransferState.writable = writable;
+                await _flushBufferedChunks(data => writable.write(data));
+                fileTransferState.useStream = true;
+                fileTransferState._opfsHandle = handle;
+                fileTransferState._opfsName = storeName;
+                addLog('📁 已启用本地流式写入', 'system');
+            }
+        } catch (e2) {
+            // OPFS 也不可用 → 保持 Map 降级
+        }
     }
+}
+
+// 从乱序缓存中找出累计确认点之后的所有空洞
+function _collectMissingSeqs(maxCount) {
+    const expected = fileTransferState._lastCumulAck + 1;
+    const missing = [];
+    const outOfOrder = [...fileTransferState.receivedChunks.keys()]
+        .filter(s => s > expected)
+        .sort((a, b) => a - b);
+    let cursor = expected;
+    for (const s of outOfOrder) {
+        while (cursor < s && missing.length < maxCount) missing.push(cursor++);
+        if (missing.length >= maxCount) break;
+        cursor = s + 1;
+    }
+    return missing;
+}
+
+// 高频反馈：累计 ACK + 明确缺口列表，即使首片丢失也能立刻让发送端补发
+function _sendChunkFeedback(force, missing) {
+    const now = Date.now();
+    const lastSeq = fileTransferState._lastCumulAck;
+    const totalChunks = fileTransferState.fileInfo?.chunks || 0;
+    const finished = totalChunks > 0 && lastSeq === totalChunks - 1;
+    const interval = isInCall ? 160 : ACK_FEEDBACK_MS;
+    if (!force && !finished && now - (fileTransferState._lastFeedbackAt || 0) < interval) return;
+    const gaps = missing || _collectMissingSeqs(MAX_NACK_SEQS);
+    const advanced = lastSeq - (fileTransferState._lastSentAck ?? -1);
+    if (!force && !finished && gaps.length === 0 && advanced < 3) return;
+    fileTransferState._lastFeedbackAt = now;
+    try {
+        conn.send(JSON.stringify({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: finished }));
+        fileTransferState._lastSentAck = lastSeq;
+    } catch (e) {}
 }
 
 // 接收文件分片（帧格式见 buildFrame）
@@ -1312,30 +1478,24 @@ function handleFileChunk(frame) {
         return;
     }
 
-    // 缺口检测：收到超前分片说明中间有丢失，主动请求补发（最多 1 次/秒）
+    // 累计 ACK：连续分片到达即推进；乱序分片先暂存
     const expected = fileTransferState._lastCumulAck + 1;
-    if (seq > expected) {
-        const nowGap = Date.now();
-        if (nowGap - (fileTransferState._nackAt || 0) > 1000) {
-            fileTransferState._nackAt = nowGap;
-            conn.send(JSON.stringify({ type: 'chunk-nack', seq: expected }));
-        }
-    }
-
-    // 累计 ACK：增量 ≥10 或最后一片时发送
-    if (seq === fileTransferState._lastCumulAck + 1) {
+    if (seq === expected) {
         fileTransferState._lastCumulAck = seq;
         while (fileTransferState.receivedChunks.has(fileTransferState._lastCumulAck + 1)) {
             fileTransferState._lastCumulAck++;
         }
     }
 
-    // 重复分片判定（重传导致）：不重复写盘、不重复计数
+    // 重复分片判定（重传导致）：不重复写盘、不重复计数，但仍给发送端反馈
     const streaming = fileTransferState.useStream || fileTransferState.useAndroidStream;
     const duplicate = streaming
         ? (seq < fileTransferState._nextStreamSeq || fileTransferState.receivedChunks.has(seq))
         : fileTransferState.receivedChunks.has(seq);
-    if (duplicate) return;
+    if (duplicate) {
+        _sendChunkFeedback(false);
+        return;
+    }
 
     const now = Date.now();
     if (fileTransferState.useStream && fileTransferState.writable) {
@@ -1382,7 +1542,10 @@ function handleFileChunk(frame) {
     } else {
         // 内存兜底模式：乱序分片缓存超限则请求补发，避免内存膨胀
         if (fileTransferState.receivedChunks.size >= MAX_PARTIAL_CHUNKS) {
-            conn.send(JSON.stringify({ type: 'chunk-nack', seq: fileTransferState._lastCumulAck + 1 }));
+            const gaps = _collectMissingSeqs(MAX_NACK_SEQS);
+            if (!gaps.includes(expected)) gaps.unshift(expected);
+            conn.send(JSON.stringify({ type: 'chunk-nack', seq: expected, seqs: gaps }));
+            _sendChunkFeedback(true, gaps);
             return;
         }
         fileTransferState.receivedChunks.set(seq, data);
@@ -1406,13 +1569,15 @@ function handleFileChunk(frame) {
         };
     }
 
-    // 批量 ACK：累计增量 ≥10 或最后一片时发送
-    const totalChunks = fileTransferState.fileInfo.chunks || 0;
-    if (fileTransferState._lastCumulAck - fileTransferState._lastSentAck >= 10 ||
-        (totalChunks > 0 && fileTransferState._lastCumulAck === totalChunks - 1)) {
-        conn.send(JSON.stringify({ type: 'chunk-ack-batch', lastSeq: fileTransferState._lastCumulAck }));
-        fileTransferState._lastSentAck = fileTransferState._lastCumulAck;
+    // 缺口通知（兼容旧版发送端，新版通过 missing 列表精确补发）
+    if (now - (fileTransferState._nackAt || 0) > 250) {
+        const gaps = _collectMissingSeqs(MAX_NACK_SEQS);
+        if (gaps.length) {
+            fileTransferState._nackAt = now;
+            conn.send(JSON.stringify({ type: 'chunk-nack', seq: gaps[0], seqs: gaps }));
+        }
     }
+    _sendChunkFeedback(false);
 }
 
 // 文件接收完成
@@ -1430,6 +1595,19 @@ async function handleFileComplete() {
         if (fileTransferState.useAndroidStream && typeof Android !== 'undefined' && Android.cancelFileSave) {
             try { Android.cancelFileSave(); } catch (_) {}
         }
+        if (fileTransferState.useStream && fileTransferState.writable) {
+            try { fileTransferState.writable.abort(); } catch (_) {}
+            const opfsName = fileTransferState._opfsName;
+            if (opfsName) {
+                setTimeout(async () => {
+                    try { await (await navigator.storage.getDirectory()).removeEntry(opfsName); } catch (_) {}
+                }, 0);
+            }
+            fileTransferState.writable = null;
+            fileTransferState.useStream = false;
+        }
+        fileTransferState._opfsHandle = null;
+        fileTransferState._opfsName = null;
         // 保留续传点，等待对方重发同一文件时续传
         fileTransferState.receiving = false;
         fileTransferState.receivedCount = 0;
@@ -1440,13 +1618,29 @@ async function handleFileComplete() {
     }
 
     if (fileTransferState.useStream && fileTransferState.writable) {
+        const opfsHandle = fileTransferState._opfsHandle;
+        const opfsName = fileTransferState._opfsName;
         try {
             await fileTransferState.writable.close();
+            if (opfsHandle) {
+                const blob = await opfsHandle.getFile();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = name;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 300000);
+                setTimeout(async () => {
+                    try { await (await navigator.storage.getDirectory()).removeEntry(opfsName); } catch (_) {}
+                }, 60000);
+            }
             addLog(`文件接收完成: ${name}`, 'success');
         } catch (e) {
             addLog(`文件写入失败: ${e.message}`, 'error');
         }
         fileTransferState.writable = null;
+        fileTransferState._opfsHandle = null;
+        fileTransferState._opfsName = null;
     } else if (fileTransferState.useAndroidStream) {
         try {
             Android.endFileSave();
@@ -1482,6 +1676,8 @@ async function handleFileComplete() {
     fileTransferState.receivedCount = 0;
     fileTransferState.receivedSize = 0;
     fileTransferState.useAndroidStream = false;
+    fileTransferState._opfsHandle = null;
+    fileTransferState._opfsName = null;
     _partialReceive = null;
     // 处理下一个排队文件
     if (_pendingFileQueue.length > 0) {

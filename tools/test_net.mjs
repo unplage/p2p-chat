@@ -147,4 +147,126 @@ const view = new Uint8Array([9, 8, 7, 6, 5]).subarray(1, 4);
 assert.deepStrictEqual([...new Uint8Array(T.toArrayBuffer(view))], [8, 7, 6]);
 console.log('✓ 二进制帧协议往返 / 旧格式兼容');
 
+// ---- 文件传输：缺口检测与重传计数（防止分片 0 重传风暴） ----
+const transferSetup = `
+const MAX_CHUNK_RETRIES = 6;
+const MAX_NACK_SEQS = 32;
+const ACK_FEEDBACK_MS = 60;
+const MIN_WINDOW = 8;
+const MAX_WINDOW = 64;
+const CHUNK_SIZE = 16000;
+let sendWindow = new Map();
+let fileTransferState = { sending: true, receiving: true, receivedChunks: new Map(), _lastCumulAck: -1, _lastSentAck: -1, fileInfo: { chunks: 20 } };
+let conn = { open: true, send(m) { globalThis.__sent.push(typeof m === 'string' ? JSON.parse(m) : m); } };
+let isConnected = true;
+let isInCall = false;
+let _rto = 1200;
+let _transferRtt = 0;
+let _transferAckRate = 0;
+let windowSize = 16;
+let _rejectSend = null;
+let _activeTransfer = null;
+let _pendingChunks = [];
+let _windowWaiters = [];
+let _lastAckedSeq = -1;
+let sentAckSize = 0;
+function addLog() {}
+function buildChunkPacket(seq, data) { return { seq, data }; }
+function updateReceiveProgress() {}
+function showReceivingFile() {}
+let _partialReceive = null;
+let lastUIUpdate = 0;
+const UI_UPDATE_INTERVAL = 100;
+const MAX_PARTIAL_CHUNKS = 2048;
+function sanitizeName(n) { return n; }
+function uint8ArrayToBase64() { return ''; }
+`;
+const transferFns = [
+    '_collectMissingSeqs', '_sendChunkFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
+    '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
+    'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow',
+    'handleFileChunk'
+].map(grab);
+const transferHarness = [
+    crcTableSrc,
+    grab('crc32'),
+    transferSetup,
+    ...transferFns,
+    `globalThis.__x = {
+        sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
+        tryResendChunk, requestResend, handleFileChunk, crc32,
+        get retries() { return sendWindow.get(0)?.retries; },
+        get acks() { return globalThis.__sent.filter(m => m.type === 'chunk-ack-batch'); }
+    };`
+].join('\n');
+const transferSandbox = {
+    console, Uint8Array, ArrayBuffer, DataView, Math, JSON, Date,
+    setTimeout: () => 1, clearTimeout: () => {},
+    setInterval: () => 1, clearInterval: () => {},
+    window: {}, __sent: []
+};
+transferSandbox.globalThis = transferSandbox;
+vm.createContext(transferSandbox);
+vm.runInContext(transferHarness, transferSandbox);
+const X = transferSandbox.__x;
+
+// 首片丢失：后续分片到达时，反馈必须明确指出缺口 0
+for (let i = 1; i <= 15; i++) X.fileTransferState.receivedChunks.set(i, new Uint8Array([i]));
+assert.deepStrictEqual([...X._collectMissingSeqs(32)], [0]);
+X._sendChunkFeedback(true);
+const ack = X.acks[X.acks.length - 1];
+assert.strictEqual(ack.lastSeq, -1);
+assert.deepStrictEqual([...ack.missing], [0]);
+
+// 乱序空洞：累计已到 5，收到 7、9 → 缺口为 6、8
+X.fileTransferState.receivedChunks = new Map([[7, new Uint8Array([7])], [9, new Uint8Array([9])]]);
+X.fileTransferState._lastCumulAck = 5;
+assert.deepStrictEqual([...X._collectMissingSeqs(32)], [6, 8]);
+
+// NACK 洪泛不得累加失败计数，且同一分片只快速重传一次
+X.sendWindow.set(0, { data: new Uint8Array([0]), retries: 0, lastNackAt: 0, nackResends: 0, timer: null });
+for (let i = 0; i < 20; i++) X.requestResend(0, 120);
+assert.strictEqual(X.retries, 0);
+assert.strictEqual(transferSandbox.__sent.filter(m => m.seq === 0 || (m.missing && m.missing.includes(0))).length >= 1, true);
+
+// 只有持续静默超时才计入失败次数，超过上限统一失败
+for (let i = 0; i < 6; i++) X.tryResendChunk(0);
+assert.strictEqual(X.retries, 6);
+assert.strictEqual(X.fileTransferState.sending, true);
+X.tryResendChunk(0);
+assert.strictEqual(X.fileTransferState.sending, false);
+assert.strictEqual(X.sendWindow.size, 0);
+
+// 端到端：首片丢失 → 缺口反馈 → 发送端补发 → 累计 ACK 推进到最后一片
+X.fileTransferState.sending = true;
+X.fileTransferState.receivedChunks = new Map();
+X.fileTransferState._lastCumulAck = -1;
+X.fileTransferState._lastSentAck = -1;
+X.fileTransferState._lastFeedbackAt = 0;
+X.fileTransferState._nackAt = 0;
+X.fileTransferState.receivedCount = 0;
+X.fileTransferState.receivedSize = 0;
+X.fileTransferState.fileInfo = { chunks: 5 };
+transferSandbox.__sent.length = 0;
+for (let i = 1; i < 5; i++) {
+    const data = new Uint8Array([i]);
+    X.handleFileChunk({ seq: i, crc: X.crc32(data), data });
+}
+const nack = transferSandbox.__sent.find(m => m.type === 'chunk-nack');
+assert.strictEqual(nack?.seq, 0);
+const gapAck = X.acks.find(m => m.lastSeq === -1);
+assert.deepStrictEqual([...gapAck.missing], [0]);
+
+transferSandbox.__sent.length = 0;
+X.sendWindow.set(0, { data: new Uint8Array([0]), retries: 0, lastNackAt: 0, nackResends: 0, timer: null });
+X.requestResend(0, 0);
+const resentFrame = transferSandbox.__sent.find(m => m.seq === 0 && m.data);
+assert.ok(resentFrame, '发送端应立即补发分片 0');
+X.handleFileChunk({ seq: 0, crc: X.crc32(resentFrame.data), data: resentFrame.data });
+const finalAck = X.acks[X.acks.length - 1];
+assert.strictEqual(finalAck.lastSeq, 4);
+assert.strictEqual(finalAck.done, true);
+assert.deepStrictEqual([...finalAck.missing], []);
+console.log('✓ 文件传输缺口反馈 / 重传计数防风暴 / 首片丢失恢复');
+
 console.log('\n全部自检通过 ✅');
