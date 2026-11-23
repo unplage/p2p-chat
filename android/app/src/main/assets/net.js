@@ -241,6 +241,11 @@
                     if (r.type === 'remote-inbound-rtp') {
                         remoteInbound.push(r);
                     }
+                    if (r.type === 'data-channel') {
+                        // 数据通道字节必须计入收发总量，否则大文件传输时会被误判为网络黑洞
+                        snap.totalSent += r.bytesSent || 0;
+                        snap.totalRecv += r.bytesReceived || 0;
+                    }
                     if (r.type === 'inbound-rtp') {
                         snap.totalRecv += r.bytesReceived || 0;
                         const kind = r.kind === 'audio' ? 'audio' : 'video';

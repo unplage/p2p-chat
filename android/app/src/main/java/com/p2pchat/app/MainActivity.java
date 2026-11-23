@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -32,6 +33,7 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -46,6 +48,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int FILE_CHOOSER_REQUEST_CODE = 100;
     private static final int PERMISSION_REQUEST_CODE = 200;
     private OutputStream currentOutStream;
+    private FileSaver fileSaver;
     private String currentFilename;
     private Uri currentUri;
     private File currentFile;
@@ -140,7 +143,8 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        webView.addJavascriptInterface(new FileSaver(), "Android");
+        fileSaver = new FileSaver();
+        webView.addJavascriptInterface(fileSaver, "Android");
         registerNetworkListener();
 
         webView.loadUrl("file:///android_asset/index.html");
@@ -184,8 +188,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     public class FileSaver {
+        private void notifyJsError(String message) {
+            try {
+                webView.evaluateJavascript(
+                    "typeof addLog === 'function' && addLog(" + org.json.JSONObject.quote(message) + ", 'error')", null);
+            } catch (Exception ignored) {}
+        }
+
         @JavascriptInterface
-        public void startFileSave(String filename) {
+        public boolean startFileSave(String filename) {
+            cancelFileSave();
             try {
                 currentFilename = filename;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -193,58 +205,74 @@ public class MainActivity extends AppCompatActivity {
                     values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
                     values.put(MediaStore.Downloads.MIME_TYPE, getMimeType(filename));
                     values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/P2PChat");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
                     currentUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                     if (currentUri != null) {
-                        currentOutStream = getContentResolver().openOutputStream(currentUri);
+                        OutputStream raw = getContentResolver().openOutputStream(currentUri);
+                        currentOutStream = raw == null ? null : new BufferedOutputStream(raw, 64 * 1024);
                     }
                 } else {
                     File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "P2PChat");
                     if (!dir.exists()) dir.mkdirs();
                     currentFile = new File(dir, filename);
-                    currentOutStream = new FileOutputStream(currentFile);
+                    currentOutStream = new BufferedOutputStream(new FileOutputStream(currentFile), 64 * 1024);
                 }
                 if (currentOutStream == null) {
-                    throw new RuntimeException("无法打开输出流");
+                    notifyJsError("无法打开输出流");
+                    cancelFileSave();
+                    return false;
                 }
+                return true;
             } catch (Exception e) {
-                currentOutStream = null;
-                currentFilename = null;
-                currentUri = null;
-                currentFile = null;
-                throw new RuntimeException(e.getMessage());
+                notifyJsError("无法打开文件: " + e.getMessage());
+                cancelFileSave();
+                return false;
             }
         }
 
         @JavascriptInterface
-        public void appendFileChunk(String base64Chunk) {
-            if (currentOutStream == null) return;
+        public boolean appendFileChunk(String base64Chunk) {
+            if (currentOutStream == null) {
+                notifyJsError("文件写入流已关闭");
+                return false;
+            }
             try {
-                byte[] data = Base64.decode(base64Chunk, Base64.DEFAULT);
+                byte[] data = Base64.decode(base64Chunk, Base64.NO_WRAP);
                 currentOutStream.write(data);
+                return true;
             } catch (Exception e) {
-                throw new RuntimeException(e.getMessage());
+                notifyJsError("文件写入失败: " + e.getMessage());
+                return false;
             }
         }
 
         @JavascriptInterface
-        public void endFileSave() {
+        public boolean endFileSave() {
             try {
                 if (currentOutStream != null) {
+                    currentOutStream.flush();
                     currentOutStream.close();
                     currentOutStream = null;
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && currentUri != null) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(currentUri, values, null, null);
+                }
                 final String fname = currentFilename;
                 runOnUiThread(() -> Toast.makeText(MainActivity.this, "✓ 已保存到 Downloads/P2PChat/" + fname, Toast.LENGTH_LONG).show());
+                currentFilename = null;
+                currentUri = null;
+                currentFile = null;
+                return true;
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(MainActivity.this, "文件保存失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                notifyJsError("文件保存失败: " + e.getMessage());
+                return false;
             }
-            currentFilename = null;
-            currentUri = null;
-            currentFile = null;
         }
 
         @JavascriptInterface
-        public void cancelFileSave() {
+        public boolean cancelFileSave() {
             try {
                 if (currentOutStream != null) {
                     currentOutStream.close();
@@ -259,6 +287,17 @@ public class MainActivity extends AppCompatActivity {
             currentFilename = null;
             currentUri = null;
             currentFile = null;
+            return true;
+        }
+
+        @JavascriptInterface
+        public long availableSpace() {
+            try {
+                StatFs stat = new StatFs(Environment.getExternalStorageDirectory().getPath());
+                return stat.getAvailableBytes();
+            } catch (Exception e) {
+                return -1;
+            }
         }
 
         /** 切换通话音频输出：speaker / earpiece / bluetooth */
@@ -458,6 +497,7 @@ public class MainActivity extends AppCompatActivity {
                 networkCallback = null;
             }
         } catch (Exception ignored) {}
+        if (fileSaver != null) fileSaver.cancelFileSave();
         exitCommunicationMode();
         super.onDestroy();
     }

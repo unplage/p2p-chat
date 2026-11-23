@@ -30,7 +30,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 ## Implementation details
 
 - **Connection**: creator = `new Peer(roomId, peerOptions)`, joiner = `new Peer(peerOptions)` then `peer.connect(roomId)`. Auto-reconnect on disconnect with `_reconnectAttempts`.
-- **File transfer**: binary frame `[P2PF][type][flags][rsv][seq][crc32][payload]` (legacy 8-byte header still parsed), 16KB chunks (8KB during calls), ACK/NACK sliding window adaptive 8–64 via measured throughput×RTT, gap NACK, resume by `fileId`, backpressure guard, 5 retries, max 10GB. ACK every 10 chunks.
+- **File transfer**: binary frame `[P2PF][type][flags][rsv][seq][crc32][payload]` (legacy 8-byte header still parsed; `flags` high bit + 7-bit transferId isolates stale frames), 16KB chunks (8KB during calls), adaptive 8–64 window via throughput×RTT/BDP, CRC32 slicing-by-8, 60ms cumulative ACK with explicit gap list, selective NACK resend (fast path not counted as timeout failure), 6 silent timeouts with adaptive RTO, resume by `fileId` (includes chunkSize, dual 32-bit hash), write-chain serialization with disk-error propagation, OPFS/Android streaming fallback, write backpressure, max 10GB.
 - **Heartbeat**: 60s interval, 2h timeout, 6 max failures — relaxed to not interrupt large transfers
 - **Adaptive bitrate**: in `net.js`; 9 video tiers (60kbps–2Mbps) + voice-first priority (`audio=high/low`), sampled every 1s, down instantly on audio loss >2%, up after 2 consecutive good samples (≥6s apart)
 - **Image compression**: auto-resize 800px, JPEG quality 0.6
@@ -41,7 +41,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 
 ## Release checklist
 
-1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` (currently `v13`) and keep `net.js` + `assets/net.js` in sync
+1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` (currently `v15`) and keep `net.js` + `assets/net.js` in sync
 2. Update `versionCode` + `versionName` in `android/app/build.gradle.kts` (currently 9 / 1.3.0)
 3. Build APK: `./gradlew assembleDebug` (from `android/`)
 4. `git tag -a v<version> -m "<message>"` and push

@@ -104,12 +104,14 @@ const harness = [
     'const FRAME_TYPE_FILE = 1;',
     'const FRAME_TYPE_VOICE = 2;',
     'const FRAME_HEADER = 16;',
+    'const FRAME_FLAG_TRANSFER = 0x80;',
+    'let _frameTransferId = 0;',
     grab('buildFrame'),
     grab('buildChunkPacket'),
     grab('buildVoiceFrame'),
     grab('parseFrame'),
     grab('toArrayBuffer'),
-    'globalThis.__t = { buildFrame, buildChunkPacket, buildVoiceFrame, parseFrame, toArrayBuffer, crc32 };'
+    'globalThis.__t = { buildFrame, buildChunkPacket, buildVoiceFrame, parseFrame, toArrayBuffer, crc32, setTransferId(id) { _frameTransferId = id; } };'
 ].join('\n');
 const frameSandbox = { console, Uint8Array, ArrayBuffer, DataView, Math, JSON };
 frameSandbox.globalThis = frameSandbox;
@@ -156,7 +158,15 @@ const MIN_WINDOW = 8;
 const MAX_WINDOW = 64;
 const CHUNK_SIZE = 16000;
 let sendWindow = new Map();
-let fileTransferState = { sending: true, receiving: true, receivedChunks: new Map(), _lastCumulAck: -1, _lastSentAck: -1, fileInfo: { chunks: 20 } };
+let fileTransferState = {
+    sending: true, receiving: true, receivedChunks: new Map(),
+    _lastCumulAck: -1, _lastSentAck: -1, _lastChunkSeq: -1, _lastFeedbackAt: 0,
+    _chunkSize: 16000, _transferId: 0, _nackAt: 0, _nextStreamSeq: 0,
+    receivedCount: 0, receivedSize: 0,
+    useStream: false, useAndroidStream: false, writable: null, _opfsName: null,
+    _writeChain: null, _pendingWrites: 0, _writeFailed: false,
+    fileInfo: { chunks: 20 }
+};
 let conn = { open: true, send(m) { globalThis.__sent.push(typeof m === 'string' ? JSON.parse(m) : m); } };
 let isConnected = true;
 let isInCall = false;
@@ -178,14 +188,22 @@ let _partialReceive = null;
 let lastUIUpdate = 0;
 const UI_UPDATE_INTERVAL = 100;
 const MAX_PARTIAL_CHUNKS = 2048;
+const MAX_PENDING_WRITES = 64;
+const FRAME_FLAG_TRANSFER = 0x80;
 function sanitizeName(n) { return n; }
 function uint8ArrayToBase64() { return ''; }
+function _abortReceive() {
+    fileTransferState.receiving = false;
+    fileTransferState._writeChain = null;
+    fileTransferState._pendingWrites = 0;
+    fileTransferState._writeFailed = false;
+}
 `;
 const transferFns = [
     '_collectMissingSeqs', '_sendChunkFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
     'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow',
-    'handleFileChunk'
+    '_queueWrite', 'handleFileChunk', 'fileIdOf'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -194,7 +212,7 @@ const transferHarness = [
     ...transferFns,
     `globalThis.__x = {
         sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-        tryResendChunk, requestResend, handleFileChunk, crc32,
+        tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf,
         get retries() { return sendWindow.get(0)?.retries; },
         get acks() { return globalThis.__sent.filter(m => m.type === 'chunk-ack-batch'); }
     };`
@@ -268,5 +286,44 @@ assert.strictEqual(finalAck.lastSeq, 4);
 assert.strictEqual(finalAck.done, true);
 assert.deepStrictEqual([...finalAck.missing], []);
 console.log('✓ 文件传输缺口反馈 / 重传计数防风暴 / 首片丢失恢复');
+
+// CRC32 slicing-by-8 与经典逐字节算法结果一致
+const refCrc = (buf) => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let j = 0; j < 8; j++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+        table[i] = c >>> 0;
+    }
+    let crc = 0xFFFFFFFF;
+    for (let i = 0; i < buf.length; i++) crc = table[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
+    return (crc ^ 0xFFFFFFFF) >>> 0;
+};
+for (const len of [0, 1, 7, 8, 9, 100, 16000]) {
+    const buf = new Uint8Array(len);
+    for (let i = 0; i < len; i++) buf[i] = (i * 37 + 11) & 0xFF;
+    assert.strictEqual(T.crc32(buf), refCrc(buf), 'CRC32 length ' + len);
+}
+console.log('✓ CRC32 slicing-by-8 与逐字节算法一致');
+
+// transferId 写在帧头 flags 中；接收端拒绝上一轮传输的在途分片
+T.setTransferId(7);
+const tagged = T.parseFrame(T.buildChunkPacket(3, payload));
+assert.strictEqual(tagged.flags, 0x80 | 7);
+T.setTransferId(0);
+X.fileTransferState._transferId = 9;
+X.fileTransferState.receivedChunks = new Map();
+X.fileTransferState._lastCumulAck = -1;
+X.fileTransferState.receivedCount = 0;
+transferSandbox.__sent.length = 0;
+X.handleFileChunk({ seq: 1, flags: 0x80 | 7, crc: X.crc32(payload), data: payload });
+assert.strictEqual(X.fileTransferState.receivedCount, 0);
+assert.strictEqual(transferSandbox.__sent.length, 0);
+
+// fileId 必须区分分片大小，避免跨通话模式错误续传
+const fakeFile = { name: 'a.bin', size: 1000, lastModified: 123 };
+assert.notStrictEqual(X.fileIdOf(fakeFile, 16000), X.fileIdOf(fakeFile, 8000));
+assert.strictEqual(X.fileIdOf(fakeFile, 16000), X.fileIdOf(fakeFile, 16000));
+console.log('✓ transferId 隔离 / fileId 含分片大小');
 
 console.log('\n全部自检通过 ✅');
