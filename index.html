@@ -327,13 +327,14 @@ let fileTransferState = {
     _writeChain: null,
     _pendingWrites: 0,
     _writeFailed: false,
+    _writtenSize: 0,
     _transferId: 0
 };
 let receiveHistory = []; // 最近接收完成文件 [{ name, size }]
 let _pendingFileQueue = [];    // 接收队列数组（支持多文件排队）
 
 // 文件发送滑动窗口状态
-let sendWindow = new Map();  // seq → { data: Uint8Array, retries, timer, lastNackAt }
+let sendWindow = new Map();  // seq → { data: Uint8Array, silentRetries, timer, lastNackAt, nackTimer }
 let nextSendSeq = 0;
 let windowSize = 16;          // 滑动窗口大小（按实测吞吐自适应）
 let sentAckSize = 0;         // 已确认字节数（用于进度条）
@@ -427,10 +428,11 @@ let _backgroundCanvasTrack = null;
 // ==================== 心跳检测相关 ====================
 let heartbeatInterval = null;
 let heartbeatTimeout = null;
+let _awaitingHeartbeatPong = false;
 let consecutiveFailures = 0;
-const HEARTBEAT_INTERVAL = 60000; // 10秒发送一次ping
-const HEARTBEAT_TIMEOUT = 7200000;    // 等待pong超时5秒
-const MAX_CONSECUTIVE_FAILURES = 6;
+const HEARTBEAT_INTERVAL = 15000;    // 每 15 秒发送一次 ping
+const HEARTBEAT_TIMEOUT = 20000;     // 20 秒内未收到 pong 计一次失败
+const MAX_CONSECUTIVE_FAILURES = 3;  // 累计 3 次判死链（约 45~105 秒）
 
 // ==================== 日志系统 ====================
 function addLog(msg, type='system') {
@@ -496,7 +498,8 @@ function cancelWaiting() {
 
 function startReconnect() {
     if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
-    if (!_roomId || isInCall || _reconnectAttempts >= 5) {
+    if (isInCall) return;
+    if (!_roomId || _reconnectAttempts >= 5) {
         _reconnectAttempts = 0;
         addLog('自动重连已达上限，请手动重新连接 ⚙️', 'error');
         return;
@@ -511,6 +514,7 @@ function startReconnect() {
         conn = null;
         if (_isCreator) {
             peer = new Peer(_roomId, peerOptions);
+            bindPeerCallHandler(peer);
             peer.on('open', (id) => {
                 addLog(`✅ 已重新上线 (${_roomId})，等待对方连接...`, 'success');
                 document.getElementById('myPeerId').textContent = id;
@@ -528,6 +532,7 @@ function startReconnect() {
             });
         } else {
             peer = new Peer(peerOptions);
+            bindPeerCallHandler(peer);
             peer.on('open', () => {
                 const newConn = peer.connect(_roomId);
                 if (!newConn) { startReconnect(); return; }
@@ -546,6 +551,11 @@ function startReconnect() {
 }
 
 // ==================== 房间机制 ====================
+// 统一注册来电监听：初始建连与断线重连都必须调用
+function bindPeerCallHandler(p) {
+    if (p) p.on('call', (call) => handleIncomingCall(call));
+}
+
 function createRoom() {
     const roomId = document.getElementById('roomIdInput').value.trim();
     if (!roomId) return alert('请输入房间号');
@@ -568,7 +578,7 @@ function createRoom() {
         else alert('连接失败: ' + err.message);
         cancelWaiting();
     });
-    peer.on('call', (call) => { handleIncomingCall(call); });
+    bindPeerCallHandler(peer);
 }
 
 function joinRoom() {
@@ -592,7 +602,7 @@ function joinRoom() {
         alert('连接失败: ' + err.message);
         cancelWaiting();
     });
-    peer.on('call', (call) => { handleIncomingCall(call); });
+    bindPeerCallHandler(peer);
 }
 
 // ==================== 数据连接设置 ====================
@@ -640,7 +650,11 @@ function setupConnection(connection) {
                 case 'file-end': if (fileTransferState.receiving) handleFileComplete(); break;
                 case 'file-error':
                     addLog(`⚠️ 对方文件传输出错: ${msg.reason}`, 'error');
-                    _abortReceive(msg.reason || '对方传输出错', false);
+                    if (fileTransferState.sending) {
+                        _failTransfer(msg.reason || '对方传输出错', null, false);
+                    } else {
+                        _abortReceive(msg.reason || '对方传输出错', false);
+                    }
                     break;
                 case 'chunk-ack-batch': {
                     const lastSeq = msg.lastSeq;
@@ -692,6 +706,7 @@ function setupConnection(connection) {
                     conn.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
                     break;
                 case 'pong':
+                    _awaitingHeartbeatPong = false;
                     if (heartbeatTimeout) {
                         clearTimeout(heartbeatTimeout);
                         heartbeatTimeout = null;
@@ -701,6 +716,9 @@ function setupConnection(connection) {
                         _transferRtt = Math.max(0.01, (Date.now() - msg.ts) / 1000);
                         updateTransferWindow();
                     }
+                    break;
+                case 'mute':
+                    addLog(msg.muted ? '🎙️ 对方已静音' : '🎤 对方已取消静音', 'system');
                     break;
                 default: console.log('未知消息类型', msg);
             }
@@ -737,14 +755,7 @@ function setupConnection(connection) {
             mediaRecorder.stream.getTracks().forEach(t => t.stop());
         }
         // 停止心跳
-        if (heartbeatInterval) {
-            clearInterval(heartbeatInterval);
-            heartbeatInterval = null;
-        }
-        if (heartbeatTimeout) {
-            clearTimeout(heartbeatTimeout);
-            heartbeatTimeout = null;
-        }
+        stopHeartbeat();
         // 尝试自动重连
         startReconnect();
     });
@@ -766,7 +777,7 @@ function setupConnection(connection) {
             lastRestart = now;
             Net.NetworkWatch.lastRestart = now;
             addLog('⚠️ 数据通道 ICE ' + reason + '，尝试恢复...', 'warning');
-            try { pc.restartIce(); } catch (e) { console.warn('restartIce 失败', e); }
+            restartIceWithRenegotiation(pc, connection);
         };
         pc.addEventListener('iceconnectionstatechange', () => {
             const s = pc.iceConnectionState;
@@ -781,25 +792,34 @@ function setupConnection(connection) {
 }
 
 // ==================== 心跳检测 ====================
-function startHeartbeat() {
+function stopHeartbeat() {
     if (heartbeatInterval) clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+    if (heartbeatTimeout) clearTimeout(heartbeatTimeout);
+    heartbeatTimeout = null;
+    _awaitingHeartbeatPong = false;
+}
+
+function startHeartbeat() {
+    stopHeartbeat();
     consecutiveFailures = 0;
     heartbeatInterval = setInterval(() => {
-        if (conn && conn.open === true) {
-            conn.send(JSON.stringify({ type: 'ping' }));
-            heartbeatTimeout = setTimeout(() => {
-                consecutiveFailures++;
-                if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-                    addLog('❤️‍🩹 心跳连续超时，连接断开', 'error');
-                    conn.close();
-                } else {
-                    addLog(`心跳超时 (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})`, 'warning');
-                }
-            }, HEARTBEAT_TIMEOUT);
-        } else {
-            clearInterval(heartbeatInterval);
-            heartbeatInterval = null;
-        }
+        if (!conn || conn.open !== true) { stopHeartbeat(); return; }
+        if (_awaitingHeartbeatPong) return;
+        _awaitingHeartbeatPong = true;
+        try { conn.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (e) { stopHeartbeat(); return; }
+        heartbeatTimeout = setTimeout(() => {
+            heartbeatTimeout = null;
+            if (!_awaitingHeartbeatPong) return;
+            _awaitingHeartbeatPong = false;
+            consecutiveFailures++;
+            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                addLog('❤️‍🩹 心跳连续超时，连接断开', 'error');
+                conn.close();
+            } else {
+                addLog(`心跳超时 (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES})`, 'warning');
+            }
+        }, HEARTBEAT_TIMEOUT);
     }, HEARTBEAT_INTERVAL);
 }
 
@@ -1095,18 +1115,21 @@ function _cleanupTransferTimers() {
     for (const entry of sendWindow.values()) {
         clearTimeout(entry.timer);
         clearTimeout(entry.resendTimer);
+        clearTimeout(entry.nackTimer);
     }
     wakeWindowWaiters();
 }
 
-function _failTransfer(reason, logMsg) {
+function _failTransfer(reason, logMsg, notifyPeer = true) {
     if (!fileTransferState.sending) return;
     fileTransferState.sending = false;
     _cleanupTransferTimers();
     sendWindow.clear();
     _pendingChunks = [];
     _activeTransfer = null;
-    try { conn.send(JSON.stringify({ type: 'file-error', reason })); } catch (e) {}
+    if (notifyPeer) {
+        try { conn.send(JSON.stringify({ type: 'file-error', reason })); } catch (e) {}
+    }
     if (logMsg) addLog(logMsg, 'error');
     if (_rejectSend) { _rejectSend(new Error(reason)); _rejectSend = null; }
 }
@@ -1117,15 +1140,17 @@ function tryResendChunk(seq) {
     if (!entry || !fileTransferState.sending) return;
     clearTimeout(entry.timer);
     clearTimeout(entry.resendTimer);
-    entry.retries++;
-    if (entry.retries > MAX_CHUNK_RETRIES) {
+    clearTimeout(entry.nackTimer);
+    entry.silentRetries++;
+    if (entry.silentRetries > MAX_CHUNK_RETRIES) {
         _failTransfer('分片重传超过限制', `分片 ${seq} 重传超限，文件传输失败`);
         return;
     }
-    const delay = Math.min(_rto * Math.pow(2, entry.retries - 1), 8000);
+    const delay = Math.min(_rto * Math.pow(2, entry.silentRetries - 1), 8000);
+    const sent = _sendChunkNow(seq);
     entry.timer = setTimeout(() => {
         if (sendWindow.has(seq)) tryResendChunk(seq);
-    }, _sendChunkNow(seq) ? delay : 500);
+    }, sent ? delay : 500);
 }
 
 // 接收端显式 NACK：立即重传，不计入静默失败次数；节流并去重，避免 NACK 洪泛
@@ -1136,11 +1161,12 @@ function requestResend(seq, throttleMs) {
     if (throttleMs && now - (entry.lastNackAt || 0) < throttleMs) return;
     entry.lastNackAt = now;
     entry.nackResends = (entry.nackResends || 0) + 1;
-    if (entry.nackResends > 3) { tryResendChunk(seq); return; }
     clearTimeout(entry.timer);
+    const sent = _sendChunkNow(seq);
+    // 只重置静默超时计时器；NACK 快速重传本身绝不累加失败次数
     entry.timer = setTimeout(() => {
         if (sendWindow.has(seq)) tryResendChunk(seq);
-    }, _sendChunkNow(seq) ? _rto : 500);
+    }, sent ? _rto : 500);
 }
 
 // 发送侧背压检测：PeerJS 内部缓冲（消息条数）或底层 DataChannel 积压过多时暂停
@@ -1198,7 +1224,7 @@ async function resendFrom(seq) {
                 const data = new Uint8Array(raw.slice(off, Math.min(off + chunkSize, raw.length)));
                 if (!_sendChunkWithData(index, data)) break;
                 sendWindow.set(index, {
-                    data, retries: 0, lastNackAt: 0, nackResends: 0,
+                    data, silentRetries: 0, lastNackAt: 0, nackResends: 0,
                     timer: setTimeout(() => tryResendChunk(index), _rto)
                 });
                 seen.add(index);
@@ -1322,7 +1348,7 @@ async function sendFileViaP2P(file) {
                     const chunk = _pendingChunks.shift();
                     if (!_sendChunkWithData(chunk.seq, chunk.data)) break;
                     sendWindow.set(chunk.seq, {
-                        data: chunk.data, retries: 0, lastNackAt: 0, nackResends: 0,
+                        data: chunk.data, silentRetries: 0, lastNackAt: 0, nackResends: 0,
                         timer: setTimeout(() => tryResendChunk(chunk.seq), _rto)
                     });
                     if (_pendingChunks.length < windowSize) await readMore();
@@ -1399,7 +1425,9 @@ async function _flushBufferedChunks(writeFn) {
             .sort((a, b) => a - b);
         if (!seqs.length) break;
         for (const seq of seqs) {
-            await writeFn(fileTransferState.receivedChunks.get(seq));
+            const data = fileTransferState.receivedChunks.get(seq);
+            await writeFn(data);
+            fileTransferState._writtenSize += data.length;
             fileTransferState.receivedChunks.delete(seq);
         }
     }
@@ -1442,6 +1470,7 @@ function _abortReceive(reason, notifySender = true, preservePartial = false) {
     fileTransferState._writeChain = null;
     fileTransferState._pendingWrites = 0;
     fileTransferState._writeFailed = false;
+    fileTransferState._writtenSize = 0;
     fileTransferState._pendingFileQueue = [];
     if (!preservePartial) _partialReceive = null;
     if (notifySender) {
@@ -1482,6 +1511,22 @@ function _queueWrite(writeFn) {
     return true;
 }
 
+// 统一落盘入口：流式写入 / Android 桥接；Map 降级时为空操作
+function _writeChunkData(bytes) {
+    if (fileTransferState.useStream) return fileTransferState.writable.write(bytes);
+    if (typeof Android !== 'undefined' && Android.appendFileChunk(uint8ArrayToBase64(bytes)) === false) {
+        throw new Error('写入磁盘失败');
+    }
+}
+
+// 入队写盘并累计实际落盘字节；缓存分片未落盘不得算作已完成
+function _queueChunkWrite(data) {
+    return _queueWrite(async () => {
+        await _writeChunkData(data);
+        fileTransferState._writtenSize += data.length;
+    });
+}
+
 // 接收文件开始
 async function handleFileStart(info) {
     if (fileTransferState.receiving) {
@@ -1505,6 +1550,7 @@ async function handleFileStart(info) {
     fileTransferState._writeChain = null;
     fileTransferState._pendingWrites = 0;
     fileTransferState._writeFailed = false;
+    fileTransferState._writtenSize = 0;
     fileTransferState.useStream = false;
     fileTransferState.writable = null;
     fileTransferState._opfsHandle = null;
@@ -1653,7 +1699,8 @@ function handleFileChunk(frame) {
         ? (seq < fileTransferState._nextStreamSeq || fileTransferState.receivedChunks.has(seq))
         : fileTransferState.receivedChunks.has(seq);
     if (duplicate) {
-        _sendChunkFeedback(false);
+        // 强制回 ACK：发送端可能丢了上一条确认，否则会一直重传已收到的分片直至误判超限
+        _sendChunkFeedback(true);
         return;
     }
 
@@ -1668,16 +1715,8 @@ function handleFileChunk(frame) {
         return;
     }
 
-    const _write = (bytes) => fileTransferState.useStream
-        ? fileTransferState.writable.write(bytes)
-        : (() => {
-            if (typeof Android !== 'undefined' && Android.appendFileChunk(uint8ArrayToBase64(bytes)) === false) {
-                throw new Error('写入磁盘失败');
-            }
-        })();
-
     // 流式写盘背压：写入队列过长时丢弃该片，由 NACK 触发补发
-    if (streaming && seq === fileTransferState._nextStreamSeq && !_queueWrite(() => _write(data))) {
+    if (streaming && seq === fileTransferState._nextStreamSeq && !_queueChunkWrite(data)) {
         fileTransferState._nackAt = now;
         conn.send(JSON.stringify({ type: 'chunk-nack', seq }));
         _sendChunkFeedback(false);
@@ -1699,7 +1738,7 @@ function handleFileChunk(frame) {
             while (fileTransferState.receivedChunks.has(fileTransferState._nextStreamSeq)) {
                 const nextSeq = fileTransferState._nextStreamSeq;
                 const next = fileTransferState.receivedChunks.get(nextSeq);
-                if (!_queueWrite(() => _write(next))) break;
+                if (!_queueChunkWrite(next)) break;
                 fileTransferState.receivedChunks.delete(nextSeq);
                 fileTransferState._nextStreamSeq++;
             }
@@ -1740,6 +1779,26 @@ function handleFileChunk(frame) {
     _sendChunkFeedback(false);
 }
 
+// ACK 可能先于落盘推进；完成前把已确认但仍在缓存的分片按序补写
+async function _flushPendingWrites() {
+    if (fileTransferState._writeChain) {
+        try { await fileTransferState._writeChain; } catch (e) {}
+    }
+    if (!(fileTransferState.useStream || fileTransferState.useAndroidStream)) return;
+    const seqs = [...fileTransferState.receivedChunks.keys()]
+        .filter(s => s <= fileTransferState._lastCumulAck)
+        .sort((a, b) => a - b);
+    for (const seq of seqs) {
+        const data = fileTransferState.receivedChunks.get(seq);
+        if (!_queueChunkWrite(data)) break;
+        fileTransferState.receivedChunks.delete(seq);
+        if (seq === fileTransferState._nextStreamSeq) fileTransferState._nextStreamSeq++;
+    }
+    if (fileTransferState._writeChain) {
+        try { await fileTransferState._writeChain; } catch (e) {}
+    }
+}
+
 // 文件接收完成
 async function handleFileComplete() {
     if (!fileTransferState.receiving) return;
@@ -1747,17 +1806,17 @@ async function handleFileComplete() {
     const name = sanitizeName(info.name);
     const size = info.size;
 
-    // 等待所有写盘任务落地，写失败则绝不报告成功
-    if (fileTransferState._writeChain) {
-        try { await fileTransferState._writeChain; } catch (e) {}
-    }
+    // 等待所有写盘任务落地，并补齐 ACK 已推进但尚未落盘的缓存分片
+    await _flushPendingWrites();
     if (fileTransferState._writeFailed) {
         _abortReceive('磁盘写入失败', false);
         return;
     }
 
-    // 校验分片完整性（以字节数为准，不依赖分片数，避免动态分片导致误判）
-    const sizeMismatch = fileTransferState.receivedSize !== size;
+    // 校验分片完整性：流式写入以实际落盘字节为准，缓存未落盘不得算完成
+    const streaming = fileTransferState.useStream || fileTransferState.useAndroidStream;
+    const effectiveSize = streaming ? fileTransferState._writtenSize : fileTransferState.receivedSize;
+    const sizeMismatch = effectiveSize !== size;
     const countMismatch = info.chunks > 0 && fileTransferState.receivedCount !== info.chunks;
     if (sizeMismatch || countMismatch) {
         addLog(`文件 ${name} 接收不完整 (${fileTransferState.receivedCount}/${info.chunks} 片, ${formatSize(fileTransferState.receivedSize)}/${formatSize(size)})`, 'error');
@@ -1912,6 +1971,7 @@ function handleTransferFile(input) {
 
 // ==================== 语音消息录制 ====================
 async function startVoiceRecording() {
+    if (isInCall) { alert('通话中不可录制语音消息'); return; }
     if (!conn || conn.open !== true) {
         alert('请先建立连接');
         return;
@@ -2021,17 +2081,30 @@ function addVoiceMsg(sender, base64Data, duration, type) {
 
 // ==================== 自适应码率（由 net.js 实现，语音优先） ====================
 // 语音优先：视频按可用带宽降档但不关闭，音频保持高优先级并限制码率
-function startAdaptiveBitrate(pc) {
+function startAdaptiveBitrate(pc, call) {
     Net.ABR.start(pc);
     Net.Stats.start(pc);
-    Net.NetworkWatch.attach(pc);
+    Net.NetworkWatch.attach(pc, call);
 }
 
-function setupIceStateHandler(pc) {
+// PeerJS 1.5.2 不会因 restartIce() 自动重协商：必须主动生成带 ice-restart 的新 offer
+function restartIceWithRenegotiation(pc, connection) {
+    if (!pc || pc.signalingState !== 'stable') return false;
+    try { pc.restartIce(); } catch (e) { console.warn('restartIce 失败', e); return false; }
+    const neg = connection && connection._negotiator;
+    if (neg && typeof neg._makeOffer === 'function') {
+        try { neg._makeOffer(); } catch (e) { console.warn('ICE 重协商失败', e); }
+    }
+    return true;
+}
+window.p2pRestartIce = restartIceWithRenegotiation;
+
+function setupIceStateHandler(pc, call) {
     let retryCount = 0;
     const maxRetries = 5;
     const baseDelay = 1000;
     let disconnectTimer = null;
+    let lastAttemptAt = 0;
     pc._restartTimers = [];
     pc._disconnectTimer = null;
 
@@ -2042,7 +2115,11 @@ function setupIceStateHandler(pc) {
         pc._restartTimers = [];
     }
 
-    function tryRestart() {
+    function tryRestart(reason) {
+        const now = Date.now();
+        // iceConnectionState 与 connectionState 会同时报 failed，3 秒内合并去重
+        if (now - lastAttemptAt < 3000) return;
+        lastAttemptAt = now;
         if (retryCount >= maxRetries) {
             addLog('ICE 重连已达上限，结束通话', 'error');
             clearRestartTimers();
@@ -2051,10 +2128,11 @@ function setupIceStateHandler(pc) {
         }
         const delay = Math.min(baseDelay * Math.pow(2, retryCount), 16000);
         retryCount++;
-        addLog(`ICE 重启 #${retryCount}，${delay}ms 后重试`, 'warning');
+        addLog(`ICE 重启 #${retryCount}（${reason}），${delay}ms 后重试`, 'warning');
         const timer = setTimeout(() => {
-            if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected')) {
-                try { pc.restartIce(); } catch (e) { console.error('restartIce 失败:', e); }
+            if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected' ||
+                       pc.connectionState === 'failed')) {
+                restartIceWithRenegotiation(pc, call);
             }
         }, delay);
         pc._restartTimers.push(timer);
@@ -2064,17 +2142,18 @@ function setupIceStateHandler(pc) {
         const s = pc.iceConnectionState;
         if (s === 'connected' || s === 'completed') {
             retryCount = 0;
+            lastAttemptAt = 0;
             clearRestartTimers();
             return;
         }
         if (s === 'failed') {
-            tryRestart();
+            tryRestart('ICE 失败');
         } else if (s === 'disconnected') {
             clearTimeout(disconnectTimer);
             disconnectTimer = setTimeout(() => {
                 pc._disconnectTimer = null;
                 if (pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
-                    tryRestart();
+                    tryRestart('ICE 断开');
                 }
             }, 5000);
             pc._disconnectTimer = disconnectTimer;
@@ -2085,9 +2164,10 @@ function setupIceStateHandler(pc) {
         const s = pc.connectionState;
         if (s === 'failed') {
             addLog('⚠️ 连接失败，尝试恢复...', 'warning');
-            tryRestart();
+            tryRestart('连接失败');
         } else if (s === 'connected') {
             retryCount = 0;
+            lastAttemptAt = 0;
             clearRestartTimers();
         }
     };
@@ -2100,7 +2180,7 @@ function startStatsMonitor(pc) {
 
 // ==================== 后台视频处理 ====================
 function onAppPause() {
-    if (_isInPip || !isInCall || !localStream) return;
+    if (_isInPip || !isInCall || !localStream || _savedVideoTrack) return;
     const videoTrack = localStream.getVideoTracks()[0];
     if (!videoTrack || videoTrack.readyState !== 'live') return;
     _savedVideoTrack = videoTrack;
@@ -2141,6 +2221,18 @@ function onPiPChanged(isInPip) {
 }
 
 // ==================== 音视频通话 ====================
+function attachRemoteStream(stream) {
+    const el = document.getElementById('remoteVideo');
+    if (!el) return;
+    el.srcObject = stream;
+    try { const p = el.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (e) {}
+}
+
+async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || wakeLock) return;
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { console.warn('唤醒锁失败', e); }
+}
+
 async function startCall(type) {
     if (!conn || !peer) { addLog('❌ 请先建立数据连接', 'error'); return alert('请先建立连接'); }
     if (conn.open !== true) { addLog('❌ 数据连接未就绪', 'error'); return alert('数据通道未完全打开'); }
@@ -2188,14 +2280,14 @@ async function startCall(type) {
         
         const pc = call._pc || call.peerConnection;
         if (pc) {
-            setupIceStateHandler(pc);
+            setupIceStateHandler(pc, call);
             // 语音优先（音频优先级/FEC/DTX）由 Net.ABR.start 统一应用
-            startAdaptiveBitrate(pc);
+            startAdaptiveBitrate(pc, call);
         }
 
         call.on('stream', (remoteStream) => {
             addLog('✅ 已接收到对方视频流', 'success');
-            document.getElementById('remoteVideo').srcObject = remoteStream;
+            attachRemoteStream(remoteStream);
         });
 
         call.on('close', () => {
@@ -2212,13 +2304,7 @@ async function startCall(type) {
         document.getElementById('callOverlay').classList.add('active');
         addMsg('系统', type === 'video' ? '📹 视频通话发起中...' : '📞 语音通话发起中...', 'system');
 
-        if ('wakeLock' in navigator) {
-            try {
-                wakeLock = await navigator.wakeLock.request('screen');
-            } catch (err) {
-                console.error('唤醒锁失败:', err);
-            }
-        }
+        await requestWakeLock();
 
         if (typeof Android !== 'undefined' && Android.startCallService) {
             Android.startCallService();
@@ -2226,6 +2312,7 @@ async function startCall(type) {
     } catch (err) {
         addLog(`❌ 通话启动失败: ${err.message}`, 'error');
         console.error('通话错误详情:', err);
+        if (currentCall) { try { currentCall.close(); } catch (e) {} }
         cleanupCall();
         alert('启动失败: ' + err.message);
     } finally {
@@ -2252,7 +2339,11 @@ function handleIncomingCall(call) {
 
     addLog('正在获取本地媒体流...', 'system');
     const isMobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-    const hasVideo = call.remoteStream ? call.remoteStream.getVideoTracks().length > 0 : true;
+    const remoteStream = call._remoteStream || call.remoteStream;
+    const sdp = call.options && call.options.sdp;
+    const hasVideo = remoteStream
+        ? remoteStream.getVideoTracks().length > 0
+        : (typeof sdp === 'string' ? /m=video\b/.test(sdp) : true);
     const constraints = hasVideo ? {
         video: {
             width: { ideal: isMobile ? 640 : 1280, max: isMobile ? 1280 : 1920 },
@@ -2289,14 +2380,14 @@ function handleIncomingCall(call) {
 
             const pc = call._pc || call.peerConnection;
             if (pc) {
-                setupIceStateHandler(pc);
+                setupIceStateHandler(pc, call);
                 // 语音优先由 Net.ABR.start 统一应用
-                startAdaptiveBitrate(pc);
+                startAdaptiveBitrate(pc, call);
             }
             
             call.on('stream', (remoteStream) => {
                 addLog('✅ 已接收到对方视频流', 'success');
-                document.getElementById('remoteVideo').srcObject = remoteStream;
+                attachRemoteStream(remoteStream);
             });
             
             call.on('close', () => {
@@ -2313,13 +2404,7 @@ function handleIncomingCall(call) {
             document.getElementById('callOverlay').classList.add('active');
             addMsg('系统', '📞 通话已连接', 'system');
 
-            if ('wakeLock' in navigator) {
-                try {
-                    navigator.wakeLock.request('screen').then(lock => { wakeLock = lock; });
-                } catch (err) {
-                    console.error('唤醒锁失败:', err);
-                }
-            }
+            requestWakeLock();
 
             if (typeof Android !== 'undefined' && Android.startCallService) {
                 Android.startCallService();
@@ -2371,9 +2456,19 @@ function cleanupCall() {
     document.getElementById('voiceBtn').disabled = false;
 
     if (wakeLock) {
-        wakeLock.release();
+        try {
+            const p = wakeLock.release();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
         wakeLock = null;
     }
+    _savedVideoTrack = null;
+    if (_backgroundCanvasTrack) {
+        try { _backgroundCanvasTrack.stop(); } catch (e) {}
+        _backgroundCanvasTrack = null;
+    }
+    const muteBtn = document.getElementById('muteBtn');
+    if (muteBtn) muteBtn.textContent = '🎤';
 
     if (typeof Android !== 'undefined' && Android.stopCallService) {
         Android.stopCallService();
@@ -2403,10 +2498,11 @@ window.onNetworkTypeChanged = function (type) {
 function toggleMute() {
     if (!localStream) return;
     const audio = localStream.getAudioTracks()[0];
-    if (audio) { 
-        audio.enabled = !audio.enabled; 
-        document.getElementById('muteBtn').textContent = audio.enabled ? '🎤' : '🎙️'; 
-    }
+    if (!audio) return;
+    audio.enabled = !audio.enabled;
+    const btn = document.getElementById('muteBtn');
+    if (btn) btn.textContent = audio.enabled ? '🎤' : '🎙️';
+    try { conn.send(JSON.stringify({ type: 'mute', muted: !audio.enabled })); } catch (e) {}
 }
 
 // ==================== UI 消息显示 ====================
@@ -2458,6 +2554,10 @@ if (dropZone) {
 
 function init() {
     Net.init();
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) onAppPause();
+        else { onAppResume(); if (isInCall) requestWakeLock(); }
+    });
     console.log('P2P 房间直连版（网络自适应 + 批量文件发送增强版）已初始化');
 }
 init();

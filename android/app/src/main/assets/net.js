@@ -189,6 +189,7 @@
         lastBytesSent: 0,
         lastBytesRecv: 0,
         lastProgressTs: 0,
+        sampling: false,
 
         start(pc) {
             this.stop();
@@ -208,7 +209,8 @@
 
         async sample() {
             const pc = this.pc;
-            if (!pc) return;
+            if (!pc || this.sampling) return;
+            this.sampling = true;
             try {
                 const report = await pc.getStats();
                 const now = Date.now();
@@ -326,6 +328,8 @@
                 UI.render(snap);
             } catch (e) {
                 console.warn('[Net] 统计采集失败', e);
+            } finally {
+                this.sampling = false;
             }
         }
     };
@@ -381,7 +385,7 @@
     }
 
     // 依据可用带宽计算允许的最高档位
-    function tierCapByBandwidth(bandwidth, ceilingBitrate) {
+    function tierCapByBandwidth(bandwidth, ceilingBitrate, opts) {
         let cap = 0;
         for (let i = 0; i < VIDEO_TIERS.length; i++) {
             if (bandwidth && VIDEO_TIERS[i].bitrate > bandwidth * 0.7) break;
@@ -395,17 +399,16 @@
             }
             cap = Math.min(cap, limited);
         }
+        if (opts && (opts.cellular || opts.dataSaver || opts.saveData)) cap = Math.min(cap, 3);
         return cap;
     }
 
     function initialTier() {
         const info = networkInfo();
-        const ceiling = settings.videoMaxBitrate;
-        let cap = tierCapByBandwidth(null, ceiling);
-        if (info.cellular || settings.dataSaver || info.saveData) {
-            cap = Math.min(cap, 3);
-        }
-        return cap;
+        return tierCapByBandwidth(null, settings.videoMaxBitrate, {
+            cellular: info.cellular,
+            dataSaver: settings.dataSaver || info.saveData
+        });
     }
 
     const ABR = {
@@ -495,7 +498,11 @@
                 return;
             }
 
-            const cap = tierCapByBandwidth(snap.bandwidth, settings.videoMaxBitrate);
+            const info = networkInfo();
+            const cap = tierCapByBandwidth(snap.bandwidth, settings.videoMaxBitrate, {
+                cellular: info.cellular,
+                dataSaver: settings.dataSaver || info.saveData
+            });
             const res = decideTier({
                 now,
                 audioLoss: snap.audio.loss,
@@ -569,26 +576,35 @@
     // ---------------- 网络切换 / 黑洞恢复 ----------------
     const NetworkWatch = {
         pc: null,
+        connection: null,
         lastRestart: 0,
-        pendingReason: null,
-        timer: null,
+        idleStreak: 0,
 
-        attach(pc) {
+        attach(pc, connection) {
             this.pc = pc;
+            this.connection = connection || null;
+            this.lastRestart = 0;
+            this.idleStreak = 0;
         },
 
         detach() {
             this.pc = null;
+            this.connection = null;
+            this.idleStreak = 0;
         },
 
         onStats(snap, moved) {
             if (!this.pc) return;
-            if (moved) return;
-            // 采样期间没有任何收发 → 疑似黑洞
+            if (moved) { this.idleStreak = 0; return; }
             const idle = Date.now() - Stats.lastProgressTs;
-            if (idle > BLACKHOLE_MS && snap.totalSent > 0) {
-                this.restart('连续 ' + Math.round(idle / 1000) + 's 无数据收发');
-            }
+            // DTX 静音期本就没有媒体字节：纯语音放宽到 24s，并要求连续两个采样周期无收发
+            const pureAudio = ABR.active && !ABR.videoSender;
+            const threshold = pureAudio ? BLACKHOLE_MS * 3 : BLACKHOLE_MS;
+            if (idle <= threshold) { this.idleStreak = 0; return; }
+            this.idleStreak = (this.idleStreak || 0) + 1;
+            if (this.idleStreak < 2) return;
+            this.idleStreak = 0;
+            this.restart('连续 ' + Math.round(idle / 1000) + 's 无数据收发');
         },
 
         restart(reason) {
@@ -597,13 +613,17 @@
             if (now - this.lastRestart < ICE_RESTART_COOLDOWN) return;
             this.lastRestart = now;
             const pc = this.pc;
-            try {
-                pc.restartIce();
-                const msg = '🔄 网络异常（' + reason + '），已触发 ICE 重启';
+            let ok = false;
+            if (typeof global.p2pRestartIce === 'function') {
+                ok = global.p2pRestartIce(pc, this.connection) === true;
+            }
+            if (!ok) {
+                try { pc.restartIce(); ok = true; } catch (e) { console.warn('[Net] ICE 重启失败', e); }
+            }
+            if (ok) {
+                const msg = '🔄 网络异常（' + reason + '），已触发 ICE 重启与重协商';
                 if (typeof global.addLog === 'function') global.addLog(msg, 'warning');
                 else console.log(msg);
-            } catch (e) {
-                console.warn('[Net] ICE 重启失败', e);
             }
         }
     };
@@ -725,7 +745,10 @@
                     + '@' + (snap.video.framesPerSecond != null ? Math.round(snap.video.framesPerSecond) : '—')
                     + '　丢包 ' + fmtPct(snap.video.loss)
                     + (snap.video.qualityLimited ? '　受限:' + snap.video.qualityLimited : ''));
-                lines.push('当前档位：' + (ABR.active ? ABR.currentTier().label : '—') + '　原因：' + ABR.lastReason);
+                const tierLabel = !ABR.active ? '—'
+                    : (ABR.videoSender ? ABR.currentTier().label
+                        : Math.round(AUDIO_TIERS[ABR.audioState.tier] / 1000) + 'kbps(音频)');
+                lines.push('当前档位：' + tierLabel + '　原因：' + ABR.lastReason);
             } else {
                 lines.push('尚未建立媒体连接');
             }

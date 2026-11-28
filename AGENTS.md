@@ -31,17 +31,17 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 
 - **Connection**: creator = `new Peer(roomId, peerOptions)`, joiner = `new Peer(peerOptions)` then `peer.connect(roomId)`. Auto-reconnect on disconnect with `_reconnectAttempts`.
 - **File transfer**: binary frame `[P2PF][type][flags][rsv][seq][crc32][payload]` (legacy 8-byte header still parsed; `flags` high bit + 7-bit transferId isolates stale frames), 16KB chunks (8KB during calls), adaptive 8–64 window via throughput×RTT/BDP, CRC32 slicing-by-8, 60ms cumulative ACK with explicit gap list, selective NACK resend (fast path not counted as timeout failure), 6 silent timeouts with adaptive RTO, resume by `fileId` (includes chunkSize, dual 32-bit hash), write-chain serialization with disk-error propagation, OPFS/Android streaming fallback, write backpressure, max 10GB.
-- **Heartbeat**: 60s interval, 2h timeout, 6 max failures — relaxed to not interrupt large transfers
+- **Heartbeat**: 15s interval, 20s timeout, 3 max failures; one ping in flight at a time, pings carry `ts` for RTT sampling
 - **Adaptive bitrate**: in `net.js`; 9 video tiers (60kbps–2Mbps) + voice-first priority (`audio=high/low`), sampled every 1s, down instantly on audio loss >2%, up after 2 consecutive good samples (≥6s apart)
 - **Image compression**: auto-resize 800px, JPEG quality 0.6
 - **Voice messages**: max 60s, `audio/webm;codecs=opus`, sent as a binary frame (`FRAME_TYPE_VOICE`), played via blob URL
-- **Calls**: ICE restart + exponential backoff (1s→2s→4s→8s→16s, 5x), Opus FEC/DTX, screen wake lock; ICE black-hole detection (8s no traffic → restart, 15s cooldown); Android audio route toggle
+- **Calls**: ICE restart + exponential backoff (1s→2s→4s→8s→16s, 5x); `restartIceWithRenegotiation()` actively creates a new offer because PeerJS 1.5.2 does not auto-renegotiate. Opus FEC/DTX, screen wake lock. Black-hole detection: 8s idle / 24s for pure-audio DTX, 2 consecutive idle samples, 15s cooldown. Android audio route toggle; incoming-call video type detected via `_remoteStream` or offer SDP; reconnect paths rebind `peer.on('call')`
 - **Security**: `escapeHTML` on all user input, image URLs restricted to `http://`/`https://`
 - **UI**: Chinese labels, English identifiers
 
 ## Release checklist
 
-1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` (currently `v15`) and keep `net.js` + `assets/net.js` in sync
+1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` (currently `v16`) and keep `net.js` + `assets/net.js` in sync
 2. Update `versionCode` + `versionName` in `android/app/build.gradle.kts` (currently 9 / 1.3.0)
 3. Build APK: `./gradlew assembleDebug` (from `android/`)
 4. `git tag -a v<version> -m "<message>"` and push
@@ -49,7 +49,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 ## Pitfalls
 
 - SW scope is `/p2p-chat/`. If deploying elsewhere, `sw.js` auto-detects `BASE_PATH` from its own URL — no manual change needed.
-- The heartbeat comment on line ~329 is stale; the actual interval is 60000ms (60s).
+- `onAppPause()` may be invoked from both the Android bridge and `visibilitychange`; the `_savedVideoTrack` guard prevents double track substitution.
 - `android/app/src/main/assets/` is a copy of the web files — after editing `index.html`/`net.js`/`sw.js`, re-copy them, keeping `index.html` CRLF.
 - `net.js` is loaded before the inline script; it must stay before it or `Net.peerOptions()` at `index.html` top level fails.
 - Run `node tools/test_net.mjs` after touching ABR/frame code.
