@@ -448,13 +448,13 @@ const MAX_PENDING_WRITES = 64; // 写盘链最大待处理数，用于向发送�
 const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024; // 10GB
 const MAX_MAP_FALLBACK_BYTES = 256 * 1024 * 1024; // 无流式写入时内存兜底上限，防止手机 OOM
 const START_GATE_TIMEOUT = 3500;    // 等待接收端 file-ready/file-resume（兼容旧端可降级）
-const COMPLETE_GATE_TIMEOUT = 60000;  // 等待接收端 durable 落盘确认
+const COMPLETE_GATE_TIMEOUT = 20000;  // 等待接收端 durable 落盘确认（配合 2s 探测，不再干等 60s）
 const COMPLETE_PROBE_MS = 2000;    // 落盘确认探测间隔（确认丢失时让接收端重发）
 const RECV_STALL_MS = 60000;        // 接收端无新分片判停滞
 const CALL_TRANSFER_BPS = 4 * 1024 * 1024; // 通话中文件发送限速（字节/秒），避免挤占语音
 const MAX_QUICK_ACK_CHUNKS = 16;    // 累计推进超过该片数时立即回 ACK，避免 60ms 节流限制吞吐
-const TAIL_STALL_MS = 10000;        // 只剩末尾分片未确认时，开始主动请求补 ACK 的等待时长
-const TAIL_FORCE_MS = 20000;        // 主动探测后仍无 ACK，按已确认字节强制收尾，避免卡在 98%
+const TAIL_STALL_MS = 6000;         // 只剩末尾分片未确认时，开始主动请求补 ACK 的等待时长
+const TAIL_FORCE_MS = 12000;        // 主动探测后仍无 ACK，按已确认字节强制收尾，避免卡在尾段
 const ACK_PROBE_INTERVAL = 2000;    // 末片 ACK 探测间隔
 
 // P1: BBR 风格带宽估算状态
@@ -1083,7 +1083,15 @@ function handleControlMessage(msg) {
                     break;
                 case 'file-ack-probe':
                     // 发送端末片等待兜底：强制回一次当前累计 ACK / done 状态
-                    if (fileTransferState.receiving && _acceptTransferMsg(msg)) _sendChunkFeedback(true);
+                    if (fileTransferState.receiving && _acceptTransferMsg(msg)) {
+                        _sendChunkFeedback(true);
+                        // 数据已全部到齐时同时补发落盘确认：file-end / file-complete 任一丢失都不会卡住收尾
+                        const total = fileTransferState.fileInfo?.chunks || 0;
+                        if (total > 0 && fileTransferState._lastCumulAck >= total - 1) {
+                            _sendCtrl({ type: 'file-complete', transferId: fileTransferState._transferId });
+                            _sendFeedback({ type: 'file-complete', transferId: fileTransferState._transferId });
+                        }
+                    }
                     break;
                 case 'file-error': {
                     if (!_acceptTransferMsg(msg)) break;
@@ -2079,6 +2087,7 @@ function sendFileViaP2P(entry) {
             // 递增而非随机：连续传输不会复用同一个 7-bit ID
             _frameTransferId = (_frameTransferId % 127) + 1;
             const transferId = _frameTransferId;
+            if (_activeTransfer) _activeTransfer.transferId = transferId; // 兜底探测需要带本次传输 ID
 
             document.getElementById('sendProgress').classList.remove('hidden');
             updateSendProgress(0, '');
@@ -2236,17 +2245,21 @@ function sendFileViaP2P(entry) {
 
                     // 末片 ACK 死锁兜底：数据已全部发出、只剩少量窗口条目时主动请求接收端补 ACK。
                     // 末片 done ACK 丢失后接收端不会补发，否则发送端会永远卡在 98% 直到 STALL。
-                    const tailPending = fileDone && _pendingChunks.length === 0 &&
-                        sendWindow.size > 0 && sendWindow.size <= 4;
+                    const tailPending = fileDone && _pendingChunks.length === 0 && sendWindow.size > 0;
                     if (tailPending) {
-                        if (!tailStallSince) tailStallSince = nowTs;
+                        if (!tailStallSince) {
+                            tailStallSince = nowTs;
+                            addLog(`↻ 末片等待：窗口 ${sendWindow.size} 片未确认，累计确认 ${_lastAckedSeq + 1}/${totalChunks}`, 'warning');
+                        }
                     } else {
                         tailStallSince = 0;
                         tailProbeAt = 0;
                     }
                     if (tailStallSince && nowTs - tailStallSince >= TAIL_STALL_MS) {
                         if (!tailProbeAt || nowTs - tailProbeAt >= ACK_PROBE_INTERVAL) {
-                            _sendCtrl({ type: 'file-ack-probe', transferId });
+                            const probe = { type: 'file-ack-probe', transferId };
+                            _sendCtrl(probe);
+                            _sendFeedback({ ...probe }); // 控制通道断线时探测仍可达
                             tailProbeAt = nowTs;
                             addLog('↻ 等待末片确认，已请求接收端补发 ACK', 'warning');
                         }
@@ -2271,6 +2284,7 @@ function sendFileViaP2P(entry) {
                         if (!_sendCtrl({ type: 'file-end', transferId })) {
                             throw _transferError('发送完成消息失败', 'CONNECTION_LOST');
                         }
+                        updateSendProgress(100, ''); // 先显示完成，落盘确认等待不再让 UI 卡在尾段
                         if (!legacyPeer) {
                             try {
                                 await _awaitCompleteGate(COMPLETE_GATE_TIMEOUT);
