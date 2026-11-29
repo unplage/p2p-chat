@@ -461,7 +461,8 @@ const MIN_WINDOW = 16;         // 滑动窗口下限（提高以填充高 BDP �
 const MAX_WINDOW = 256;        // 滑动窗口上限（高 BDP 链路；1MB→4MB 在途）
 const MAX_CHUNK_RETRIES = 10;  // 静默超时重传上限（NACK 触发的快速重传不计入）
 const MAX_NACK_SEQS = 32;      // 单次反馈最多携带的缺口数量
-const MAX_SACK_SEQS = 256;     // 必须 ≥ MAX_WINDOW：累计 ACK 卡住时窗口内所有乱序分片都要能被 SACK 覆盖
+const MAX_SACK_SEQS = 256;     // 平铺列表上限（兼容旧发送端）
+const MAX_SACK_RUNS = 512;     // 区间压缩上限：正常 1~2 段，碎片过多时保留覆盖最多的区间
 const GAP_REPORT_MIN_MS = 150; // 缺口持续多久才上报（过滤无序通道的瞬时乱序）
 const ACK_FEEDBACK_MS = 60;    // 接收端反馈最小间隔
 const MAX_PENDING_WRITES = 64; // 写盘链最大待处理数，用于向发送端施加背压
@@ -1062,15 +1063,36 @@ function _handleAckBatch(msg) {
             // 简化：在有 missing 列表时增加丢包计数
         }
         // SACK：乱序已收分片逐片释放窗口槽位，避免单个缺口阻塞整条流水线
-        if (Array.isArray(msg.sack) && msg.sack.length) {
+        // 优先区间压缩列表；遍历窗口（≤MAX_WINDOW 条）做二分区间匹配，
+        // 而不是展开区间迭代，避免对端发来超大范围时卡死主线程
+        const runs = Array.isArray(msg.sackRuns) && msg.sackRuns.length ? msg.sackRuns : null;
+        const flat = Array.isArray(msg.sack) && msg.sack.length ? msg.sack : null;
+        if (runs || flat) {
             let sackBytes = 0;
-            for (const seq of msg.sack) {
-                const entry = sendWindow.get(seq);
-                if (!entry) continue;
+            const freeEntry = (seq, entry) => {
                 clearTimeout(entry.timer);
                 clearTimeout(entry.resendTimer);
                 sackBytes += entry.data.length;
                 sendWindow.delete(seq);
+            };
+            if (runs) {
+                for (const [seq, entry] of [...sendWindow]) {
+                    let lo = 0, hi = runs.length - 1, covered = false;
+                    while (lo <= hi) {
+                        const mid = (lo + hi) >> 1;
+                        const run = runs[mid];
+                        if (!Array.isArray(run) || run.length < 2) break;
+                        if (seq < run[0]) hi = mid - 1;
+                        else if (seq > run[1]) lo = mid + 1;
+                        else { covered = true; break; }
+                    }
+                    if (covered) freeEntry(seq, entry);
+                }
+            } else {
+                for (const seq of flat) {
+                    const entry = sendWindow.get(seq);
+                    if (entry) freeEntry(seq, entry);
+                }
             }
             if (sackBytes > 0) {
                 sentAckSize += sackBytes;
@@ -3490,13 +3512,34 @@ function _sendChunkFeedback(force, missing) {
     fileTransferState._lastFeedbackAt = now;
     // 携带 SACK（乱序已收分片），让发送端逐片释放窗口槽位，解除累计 ACK 的队头阻塞
     const sackSet = fileTransferState._sackSet;
-    let sack = null;
+    let sack = null;      // 兼容旧版发送端：升序平铺前 MAX_SACK_SEQS 个
+    let sackRuns = null;  // 新版：连续区间压缩，累计 ACK 卡住时也能覆盖窗口内全部在途分片
     if (sackSet && sackSet.size) {
-        sack = Array.from(sackSet).sort((a, b) => a - b).slice(0, MAX_SACK_SEQS);
+        const sorted = Array.from(sackSet).sort((a, b) => a - b);
+        sack = sorted.slice(0, MAX_SACK_SEQS);
+        sackRuns = _sackToRuns(sorted, MAX_SACK_RUNS);
     }
-    if (_sendFeedback({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: atTail, sack, transferId: fileTransferState._transferId })) {
+    if (_sendFeedback({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: atTail, sack, sackRuns, transferId: fileTransferState._transferId })) {
         fileTransferState._lastSentAck = lastSeq;
     }
+}
+
+// 把乱序已收序号压缩成连续区间。固定上限的平铺列表在累计 ACK 卡住时会一直发送"最低的 N 个"，
+// 而发送端窗口里装的是最高序号的在途分片 → 槽位永不释放 → 窗口卡死、尾段停住
+function _sackToRuns(sorted, maxRuns) {
+    const runs = [];
+    let start = -1, prev = -2;
+    for (const s of sorted) {
+        if (s === prev) continue; // 重复值防御（Set 正常不会有）
+        if (s === prev + 1) { prev = s; continue; }
+        if (start >= 0) runs.push([start, prev]);
+        start = prev = s;
+    }
+    if (start >= 0) runs.push([start, prev]);
+    if (runs.length <= maxRuns) return runs;
+    // 碎片过多时保留覆盖分片最多的区间（释放窗口槽位最有效）
+    runs.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
+    return runs.slice(0, maxRuns).sort((a, b) => a[0] - b[0]);
 }
 
 // 接收文件分片（帧格式见 buildFrame）

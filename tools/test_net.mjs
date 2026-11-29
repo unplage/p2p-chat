@@ -220,7 +220,8 @@ let _rateEma = 0;
 let _bestRateSample = 0;
 let _windowRamp = MIN_WINDOW;
 const GAP_REPORT_MIN_MS = 150;
-const MAX_SACK_SEQS = 64;
+const MAX_SACK_SEQS = 256;
+const MAX_SACK_RUNS = 512;
 const BW_SAMPLE_WINDOW = 10;
 function addLog() {}
 function buildChunkPacket(seq, data) { return { seq, data }; }
@@ -300,7 +301,7 @@ const transferFns = [
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
     'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow', 'adjustChunkSize',
     '_queueWrite', '_writeChunkData', '_queueChunkWrite', '_flushPendingWrites',
-    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle', '_alignChunks', '_promoteAfterDrain'
+    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle', '_alignChunks', '_promoteAfterDrain', '_sackToRuns'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -309,7 +310,7 @@ const transferHarness = [
     ...transferFns,
     `globalThis.__x = {
     sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate, _alignChunks, _promoteAfterDrain,
+    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate, _alignChunks, _promoteAfterDrain, _sackToRuns,
     tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf, computeFileId,
     _failTransfer, _flushPendingWrites, updateTransferWindow,
     get windowSize() { return windowSize; },
@@ -612,6 +613,43 @@ console.log('✓ SACK 选择确认 / 反馈节奏自适应 / 窗口探测 / 丢�
     assert.strictEqual(X.fileTransferState._lastCumulAck, 2, '队列满时不得推进累计 ACK');
     assert.strictEqual(X.fileTransferState.receivedChunks.has(3), true, '队列满时分片必须保留在缓存');
     console.log('✓ 写盘背压恢复（排空即补写推进 / 队列满保持背压）');
+}
+
+// ---- SACK 区间压缩：累计 ACK 卡住时也必须覆盖窗口内全部在途分片（平铺列表会饿死高序号） ----
+{
+    // 连续集合 → 单段
+    const runs1 = JSON.parse(JSON.stringify(X._sackToRuns([0, 1, 2, 3], 512)));
+    assert.deepStrictEqual(runs1, [[0, 3]], '连续集合应压缩为单段');
+    // 碎片集合 → 多段
+    const runs2 = JSON.parse(JSON.stringify(X._sackToRuns([0, 1, 5, 6, 7, 20], 512)));
+    assert.deepStrictEqual(runs2, [[0, 1], [5, 7], [20, 20]], '碎片集合应压缩为多段');
+    // 超限时保留覆盖最多的区间
+    const many = [];
+    for (let i = 0; i < 10; i++) many.push(i * 10); // 10 个孤立序号
+    for (let i = 100; i <= 199; i++) many.push(i); // 1 个 100 长的连续段
+    const capped = JSON.parse(JSON.stringify(X._sackToRuns(many.sort((a, b) => a - b), 3)));
+    assert.strictEqual(capped.length, 3, '超限应截断到 maxRuns');
+    assert.ok(capped.some(r => r[0] === 100 && r[1] === 199), '必须保留覆盖最多的区间');
+
+    // 发送端：窗口里是高序号分片（累计 ACK 卡在 -1），区间列表必须能释放它们
+    X.fileTransferState.sending = true;
+    X.sendWindow.clear();
+    for (let s2 = 300; s2 < 310; s2++) {
+        X.sendWindow.set(s2, { data: new Uint8Array([s2]), silentRetries: 0, timer: null });
+    }
+    X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: -1, sackRuns: [[0, 299], [300, 309]] });
+    assert.strictEqual(X.sendWindow.size, 0, '区间 SACK 必须释放窗口内全部在途分片（含高序号）');
+    // 旧版平铺列表仍然兼容
+    X.sendWindow.set(5, { data: new Uint8Array([5]), silentRetries: 0, timer: null });
+    X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: -1, sack: [5] });
+    assert.strictEqual(X.sendWindow.size, 0, '旧版平铺 SACK 必须继续可用');
+    // 超大范围不得卡死（遍历窗口而非展开区间）
+    X.sendWindow.set(7, { data: new Uint8Array([7]), silentRetries: 0, timer: null });
+    const t0 = Date.now();
+    X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: -1, sackRuns: [[0, 1000000000]] });
+    assert.ok(Date.now() - t0 < 100, '超大 SACK 范围必须在 100ms 内处理完');
+    assert.strictEqual(X.sendWindow.size, 0, '超大范围也必须正确释放窗口条目');
+    console.log('✓ SACK 区间压缩（全覆盖 / 兼容旧版 / 超大范围不卡死）');
 }
 
 // ---- 可控定时器：重放真实 NACK 风暴 / 重复分片 / 落盘校验 ----
