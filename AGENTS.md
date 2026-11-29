@@ -40,7 +40,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Before 
 
 ## Release checklist
 
-1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` before syncing any web-asset change (currently `v22`) and keep `net.js` + `assets/net.js` in sync
+1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` before syncing any web-asset change (currently `v23`) and keep `net.js` + `assets/net.js` in sync
 2. Update `versionCode` + `versionName` in `android/app/build.gradle.kts` (currently 11 / 1.3.2)
 3. Build APK: `./gradlew assembleDebug` (from `android/`)
 4. `git tag -a v<version> -m "<message>"` and push
