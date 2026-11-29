@@ -357,7 +357,8 @@ let fileTransferState = {
     _writePosition: 0,
     _committedSize: 0,
     _fsaHandle: null,
-    _transferId: 0
+    _transferId: 0,
+    _gapSeen: new Map()
 };
 let receiveHistory = []; // 最近接收完成文件 [{ name, size }]
 let _pendingFileQueue = [];    // 接收队列数组（支持多文件排队）
@@ -377,8 +378,13 @@ let _roomId = null;          // 当前连接的房间号，用于自动重连
 let _isCreator = false;      // 是否创建者（影响重连策略）
 let _reconnectAttempts = 0;
 let _reconnectTimer = null;
-let _transferRtt = 0.08;     // 数据通道 RTT 估算（秒），用于计算窗口大小
+let _transferRtt = 0;        // 数据通道 RTT 最小值（秒），0 表示尚未测量
+let _rttCur = 0;             // 数据通道 RTT 指数平滑值（秒），用于推导重传超时
 let _transferAckRate = 0;    // 实测吞吐（字节/秒），用于计算窗口大小
+let _dataPath = { type: 'unknown', label: '未知', rtt: 0, bitrate: 0, at: 0 };
+let _dataProbeTimer = null;
+let _dataProbeBusy = false;
+let _lastNetType = null;
 let _ackWindowStart = 0;     // 吞吐统计窗口起点
 let _ackWindowBytes = 0;     // 吞吐统计窗口基准字节数
 let _activeTransfer = null;  // 当前传输上下文 { fileId, file, chunkSize, startedAt }
@@ -435,12 +441,15 @@ const MIN_WINDOW = 16;         // 滑动窗口下限（提高以填充高 BDP �
 const MAX_WINDOW = 256;        // 滑动窗口上限（高 BDP 链路；1MB→4MB 在途）
 const MAX_CHUNK_RETRIES = 10;  // 静默超时重传上限（NACK 触发的快速重传不计入）
 const MAX_NACK_SEQS = 32;      // 单次反馈最多携带的缺口数量
+const MAX_SACK_SEQS = 64;      // 单次反馈最多携带的选择确认（SACK）分片数
+const GAP_REPORT_MIN_MS = 150; // 缺口持续多久才上报（过滤无序通道的瞬时乱序）
 const ACK_FEEDBACK_MS = 60;    // 接收端反馈最小间隔
 const MAX_PENDING_WRITES = 64; // 写盘链最大待处理数，用于向发送端施加背压
 const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024; // 10GB
 const MAX_MAP_FALLBACK_BYTES = 256 * 1024 * 1024; // 无流式写入时内存兜底上限，防止手机 OOM
 const START_GATE_TIMEOUT = 3500;    // 等待接收端 file-ready/file-resume（兼容旧端可降级）
 const COMPLETE_GATE_TIMEOUT = 60000;  // 等待接收端 durable 落盘确认
+const COMPLETE_PROBE_MS = 2000;    // 落盘确认探测间隔（确认丢失时让接收端重发）
 const RECV_STALL_MS = 60000;        // 接收端无新分片判停滞
 const CALL_TRANSFER_BPS = 4 * 1024 * 1024; // 通话中文件发送限速（字节/秒），避免挤占语音
 const MAX_QUICK_ACK_CHUNKS = 16;    // 累计推进超过该片数时立即回 ACK，避免 60ms 节流限制吞吐
@@ -451,9 +460,14 @@ const ACK_PROBE_INTERVAL = 2000;    // 末片 ACK 探测间隔
 // P1: BBR 风格带宽估算状态
 let _bwEstimate = 0;           // 当前带宽估算 (bytes/s)
 let _bwSamples = [];           // 最近的 deliveryRate 样本
+let _windowRamp = 0;           // 探测窗口（速率改善时放大，恶化时收缩）
+let _lastRateSample = 0;       // 上一轮实测速率，用于判断链路是否还有余量
+let _rateEma = 0;               // 实测速率的指数平滑值（窗口探测依据）
+let _bestRateSample = 0;       // 近期最佳速率（缓慢衰减），突破它说明链路仍有余量
 const BW_SAMPLE_WINDOW = 10;   // 保留最近 10 个 RTT 周期的样本
 let _rttMin = 0;               // 最小 RTT 样本 (ms)
 let _packetLossRate = 0;       // 丢包率估算
+let _lostSeqs = new Set();     // 已计入丢包统计的分片序号（避免重复上报放大）
 let _dupAckCount = 0;          // 连续重复 ACK 计数
 let _lastAckedSeqForDup = -1;  // 用于检测重复 ACK
 let _fastRetransmitThreshold = 3; // 快速重传阈值（3 次重复 ACK）
@@ -475,6 +489,84 @@ function _sendCtrl(obj) {
         }
         return false;
     }
+}
+// 传输反馈（ACK/NACK/ping）走主数据通道：无序通道无队头阻塞，且与文件数据同一条路径，
+// 避免有序控制通道被单个丢包卡住导致窗口停摆，也避免 ACK 与数据走不同候选路径
+function _sendFeedback(obj) {
+    let target = (conn && conn.open === true) ? conn : null;
+    if (!target) target = (ctrlConn && ctrlConn.open === true) ? ctrlConn : null;
+    if (!target) return false;
+    if (obj.transferId === 0) delete obj.transferId;
+    const payload = JSON.stringify(obj);
+    try { target.send(payload); return true; } catch (e) {
+        if (target !== ctrlConn && ctrlConn && ctrlConn.open === true) {
+            try { ctrlConn.send(payload); return true; } catch (e2) {}
+        }
+        return false;
+    }
+}
+function _dataPathLabel(localType, remoteType) {
+    if (!localType || !remoteType) return '未知';
+    if (localType === 'relay' || remoteType === 'relay') return 'TURN 中继';
+    if (localType === 'host' && remoteType === 'host') return '直连';
+    return 'NAT 穿透';
+}
+async function _sampleDataPath(pc) {
+    if (!pc || _dataProbeBusy) return;
+    _dataProbeBusy = true;
+    try {
+        const report = await Promise.race([
+            pc.getStats(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('getStats timeout')), 4000))
+        ]);
+        let selected = null;
+        const cands = {};
+        report.forEach(r => {
+            if (r.type === 'candidate-pair' && (r.nominated || r.selected)) {
+                if (!selected || (r.state === 'succeeded' && !selected.state)) selected = r;
+            }
+            if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands[r.id] = r;
+            if (r.type === 'transport' && r.selectedCandidatePairId) {
+                selected = report.get(r.selectedCandidatePairId) || selected;
+            }
+        });
+        if (!selected) return;
+        const local = cands[selected.localCandidateId];
+        const remote = cands[selected.remoteCandidateId];
+        const label = _dataPathLabel(local && local.candidateType, remote && remote.candidateType);
+        const rtt = typeof selected.currentRoundTripTime === 'number' ? selected.currentRoundTripTime : 0;
+        const bitrate = typeof selected.availableOutgoingBitrate === 'number' ? selected.availableOutgoingBitrate : 0;
+        const changed = _dataPath.label !== label;
+        _dataPath = { type: (local && local.candidateType) || 'unknown', label, rtt, bitrate, at: Date.now() };
+        if (rtt > 0) {
+            if (_rttMin === 0 || rtt < _rttMin) _rttMin = rtt;
+            _rttCur = _rttCur > 0 ? _rttCur * 0.7 + rtt * 0.3 : rtt;
+            updateTransferWindow();
+        }
+        if (bitrate > 0 && _bwEstimate === 0) {
+            _bwEstimate = Math.min(bitrate / 8, 8 * 1024 * 1024);
+            updateTransferWindow();
+        }
+        if (changed) {
+            const rttText = rtt > 0 ? ` · RTT ${Math.round(rtt * 1000)}ms` : '';
+            addLog(`📡 链路路径: ${label}${rttText}`, 'system');
+        }
+    } catch (e) {
+        // getStats 在部分 WebView 上可能失败或超时，忽略即可
+    } finally {
+        _dataProbeBusy = false;
+    }
+}
+function _startDataPathProbe(connection) {
+    _stopDataPathProbe();
+    const pc = connection && connection._pc;
+    if (!pc || typeof pc.getStats !== 'function') return;
+    _sampleDataPath(pc);
+    _dataProbeTimer = setInterval(() => _sampleDataPath(pc), 3000);
+}
+function _stopDataPathProbe() {
+    if (_dataProbeTimer) clearInterval(_dataProbeTimer);
+    _dataProbeTimer = null;
 }
 function _acceptTransferMsg(msg) {
     if (!msg || msg.transferId == null) return true; // 兼容旧版
@@ -645,14 +737,14 @@ function cancelWaiting() {
 function startReconnect() {
     if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
     if (isInCall) return;
-    if (!_roomId || _reconnectAttempts >= 5) {
+    if (!_roomId || _reconnectAttempts >= 8) {
         _reconnectAttempts = 0;
         addLog('自动重连已达上限，请手动重新连接 ⚙️', 'error');
         return;
     }
     _reconnectAttempts++;
-    const delay = Math.min(2000 * Math.pow(1.5, _reconnectAttempts - 1), 8000);
-    addLog(`⏳ 连接断开，${delay/1000}秒后自动重连 (${_reconnectAttempts}/5)...`, 'system');
+    const delay = Math.min(2000 * Math.pow(1.5, _reconnectAttempts - 1), 10000);
+    addLog(`⏳ 连接断开，${delay/1000}秒后自动重连 (${_reconnectAttempts}/8)...`, 'system');
     _reconnectTimer = setTimeout(() => {
         _reconnectTimer = null;
         if (isConnected) return;
@@ -885,6 +977,94 @@ function joinRoom() {
 }
 
 // 统一控制消息处理：主数据通道（兼容旧端）与独立控制通道共用
+// 发送端处理接收端的 ACK 批：累计确认释放窗口 + SACK 逐片释放 + 缺口统计与重传
+function _handleAckBatch(msg) {
+    if (!_acceptTransferMsg(msg)) return;
+    const lastSeq = msg.lastSeq;
+    if (msg.done === true && typeof lastSeq === 'number' && lastSeq >= _lastAckedSeq) {
+        _peerDone = true;
+        wakeWindowWaiters();
+    }
+    if (typeof lastSeq === 'number') {
+        // P1: 重复 ACK 检测 - 用于快速重传
+        if (lastSeq === _lastAckedSeqForDup) {
+            _dupAckCount++;
+            // 3 次重复 ACK 触发快速重传（不等待 RTO）
+            if (_dupAckCount === _fastRetransmitThreshold) {
+                // 重传最早未确认的分片
+                const unacked = [...sendWindow.keys()].filter(s => s > lastSeq).sort((a,b)=>a-b);
+                if (unacked.length > 0) {
+                    requestResend(unacked[0], 0); // 立即重传，不节流
+                }
+            }
+        } else {
+            _dupAckCount = 0;
+            _lastAckedSeqForDup = lastSeq;
+        }
+        
+        if (lastSeq > _lastAckedSeq) {
+            // 计算本轮确认的字节数用于丢包率估算
+            let ackedBytes = 0;
+            for (const [seq, entry] of sendWindow) {
+                if (seq <= lastSeq) {
+                    clearTimeout(entry.timer);
+                    clearTimeout(entry.resendTimer);
+                    ackedBytes += entry.data.length;
+                    sendWindow.delete(seq);
+                }
+            }
+            sentAckSize += ackedBytes;
+            _lastAckedSeq = lastSeq;
+            wakeWindowWaiters();
+            // 统计实测吞吐（1 秒窗口），用于自适应滑动窗口
+            const now = Date.now();
+            if (!_ackWindowStart) { _ackWindowStart = now; _ackWindowBytes = sentAckSize; }
+            if (now - _ackWindowStart >= 1000) {
+                const rate = (sentAckSize - _ackWindowBytes) / ((now - _ackWindowStart) / 1000);
+                if (rate > 0) _transferAckRate = rate;
+                _ackWindowBytes = sentAckSize;
+                _ackWindowStart = now;
+                updateTransferWindow();
+                _adaptWindowByRate(rate);
+            }
+            
+            // P1: 丢包率估算 - 基于发送字节 vs 确认字节
+            // 简化：在有 missing 列表时增加丢包计数
+        }
+        // SACK：乱序已收分片逐片释放窗口槽位，避免单个缺口阻塞整条流水线
+        if (Array.isArray(msg.sack) && msg.sack.length) {
+            let sackBytes = 0;
+            for (const seq of msg.sack) {
+                const entry = sendWindow.get(seq);
+                if (!entry) continue;
+                clearTimeout(entry.timer);
+                clearTimeout(entry.resendTimer);
+                sackBytes += entry.data.length;
+                sendWindow.delete(seq);
+            }
+            if (sackBytes > 0) {
+                sentAckSize += sackBytes;
+                wakeWindowWaiters();
+            }
+        }
+    }
+    if (Array.isArray(msg.missing) && msg.missing.length) {
+        // P1: 更新丢包率估算 - 同一缺口只计一次，避免重复上报把丢包率放大
+        let fresh = 0;
+        for (const seq of msg.missing) {
+            if (!_lostSeqs.has(seq)) { _lostSeqs.add(seq); fresh++; }
+        }
+        if (_lostSeqs.size > 1024) {
+            for (const s of _lostSeqs) if (s <= _lastAckedSeq) _lostSeqs.delete(s);
+        }
+        const inst = Math.min(1, fresh / Math.max(1, windowSize));
+        _packetLossRate = Math.min(0.5, _packetLossRate * 0.8 + inst * 0.2);
+        for (const seq of msg.missing) requestResend(seq, _resendThrottle());
+    } else if (_packetLossRate > 0) {
+        // 无 missing 时缓慢衰减丢包率
+        _packetLossRate *= 0.97;
+    }
+}
 function handleControlMessage(msg) {
     try {
             switch (msg.type) {
@@ -918,74 +1098,15 @@ function handleControlMessage(msg) {
                     }
                     break;
                 }
-                case 'chunk-ack-batch': {
-                    if (!_acceptTransferMsg(msg)) break;
-                    const lastSeq = msg.lastSeq;
-                    if (msg.done === true && typeof lastSeq === 'number' && lastSeq >= _lastAckedSeq) {
-                        _peerDone = true;
-                        wakeWindowWaiters();
-                    }
-                    if (typeof lastSeq === 'number') {
-                        // P1: 重复 ACK 检测 - 用于快速重传
-                        if (lastSeq === _lastAckedSeqForDup) {
-                            _dupAckCount++;
-                            // 3 次重复 ACK 触发快速重传（不等待 RTO）
-                            if (_dupAckCount === _fastRetransmitThreshold) {
-                                // 重传最早未确认的分片
-                                const unacked = [...sendWindow.keys()].filter(s => s > lastSeq).sort((a,b)=>a-b);
-                                if (unacked.length > 0) {
-                                    requestResend(unacked[0], 0); // 立即重传，不节流
-                                }
-                            }
-                        } else {
-                            _dupAckCount = 0;
-                            _lastAckedSeqForDup = lastSeq;
-                        }
-                        
-                        if (lastSeq > _lastAckedSeq) {
-                            // 计算本轮确认的字节数用于丢包率估算
-                            let ackedBytes = 0;
-                            for (const [seq, entry] of sendWindow) {
-                                if (seq <= lastSeq) {
-                                    clearTimeout(entry.timer);
-                                    clearTimeout(entry.resendTimer);
-                                    ackedBytes += entry.data.length;
-                                    sendWindow.delete(seq);
-                                }
-                            }
-                            sentAckSize += ackedBytes;
-                            _lastAckedSeq = lastSeq;
-                            wakeWindowWaiters();
-                            // 统计实测吞吐（1 秒窗口），用于自适应滑动窗口
-                            const now = Date.now();
-                            if (!_ackWindowStart) { _ackWindowStart = now; _ackWindowBytes = sentAckSize; }
-                            if (now - _ackWindowStart >= 1000) {
-                                const rate = (sentAckSize - _ackWindowBytes) / ((now - _ackWindowStart) / 1000);
-                                if (rate > 0) _transferAckRate = rate;
-                                _ackWindowBytes = sentAckSize;
-                                _ackWindowStart = now;
-                                updateTransferWindow();
-                            }
-                            
-                            // P1: 丢包率估算 - 基于发送字节 vs 确认字节
-                            // 简化：在有 missing 列表时增加丢包计数
-                        }
-                    }
-                    if (Array.isArray(msg.missing) && msg.missing.length) {
-                        // P1: 更新丢包率估算
-                        _packetLossRate = Math.min(0.5, _packetLossRate * 0.9 + msg.missing.length * 0.01);
-                        for (const seq of msg.missing) requestResend(seq, _resendThrottle());
-                    } else if (_packetLossRate > 0) {
-                        // 无 missing 时缓慢衰减丢包率
-                        _packetLossRate *= 0.99;
-                    }
+                case 'chunk-ack-batch':
+                    _handleAckBatch(msg);
                     break;
-                }
                 case 'chunk-nack': {
                     if (!_acceptTransferMsg(msg)) break;
                     if (Array.isArray(msg.seqs) && msg.seqs.length) {
                         // P1: NACK 也更新丢包率
-                        _packetLossRate = Math.min(0.5, _packetLossRate * 0.9 + msg.seqs.length * 0.01);
+                        const inst = Math.min(1, msg.seqs.length / Math.max(1, windowSize));
+                        _packetLossRate = Math.min(0.5, _packetLossRate * 0.8 + inst * 0.2);
                         for (const seq of msg.seqs) requestResend(seq, _resendThrottle());
                     } else {
                         _packetLossRate = Math.min(0.5, _packetLossRate * 0.9 + 0.01);
@@ -1009,8 +1130,15 @@ function handleControlMessage(msg) {
                 case 'file-complete':
                     if (_acceptTransferMsg(msg)) _settleCompleteGate();
                     break;
+                case 'complete-probe':
+                    // 发送端没收到落盘确认（多半是确认消息丢了或控制通道断了）：重发确认
+                    if (_acceptTransferMsg(msg)) {
+                        _sendCtrl({ type: 'file-complete', transferId: fileTransferState._transferId });
+                        _sendFeedback({ type: 'file-complete', transferId: fileTransferState._transferId });
+                    }
+                    break;
                 case 'ping':
-                    _sendCtrl({ type: 'pong', ts: msg.ts });
+                    _sendFeedback({ type: 'pong', ts: msg.ts });
                     break;
                 case 'pong':
                     _awaitingHeartbeatPong = false;
@@ -1025,6 +1153,8 @@ function handleControlMessage(msg) {
                         _rttMinSamples.push(sample);
                         if (_rttMinSamples.length > 12) _rttMinSamples.shift();
                         _transferRtt = Math.min(..._rttMinSamples);
+                        // 当前 RTT 用指数平滑：链路劣化时最小值无法反映真实状况
+                        _rttCur = _rttCur > 0 ? _rttCur * 0.7 + sample * 0.3 : sample;
                         updateTransferWindow();
                     }
                     break;
@@ -1084,6 +1214,7 @@ function setupConnection(connection) {
         _dataReconnectAttempts = 0;
         if (_dataReconnectTimer) { clearTimeout(_dataReconnectTimer); _dataReconnectTimer = null; }
         _ensureControlChannel();
+        _startDataPathProbe(connection);
         // 启动心跳检测；断线时保留的待发队列在重连后继续
         startHeartbeat();
         if (fileQueue.length && !isFileSendingActive) processFileQueue();
@@ -1111,6 +1242,7 @@ function setupConnection(connection) {
     conn.on('close', () => {
         addLog('数据连接已关闭', 'system');
         isConnected = false;
+        _stopDataPathProbe();
         document.getElementById('connBadge').textContent = '未连接';
         document.getElementById('connBadge').classList.remove('connected');
         document.getElementById('sendBtn').disabled = true;
@@ -1162,12 +1294,14 @@ function setupConnection(connection) {
             }
             if (s === 'failed') reconnect('失败');
             else if (s === 'disconnected' && !disconnectWatch) {
+                // 传输中给予更长的宽限期：短暂抖动不必打断，链路确实死亡时也要比重连看门狗快
+                const busy = fileTransferState.sending || fileTransferState.receiving;
                 disconnectWatch = setTimeout(() => {
                     disconnectWatch = null;
-                    // 传输中且有恢复迹象时不打断；否则重新建连
-                    if (pc.iceConnectionState === 'disconnected' &&
-                        !(fileTransferState.sending || fileTransferState.receiving)) reconnect('断开');
-                }, 8000);
+                    if (pc.iceConnectionState === 'disconnected') {
+                        reconnect('断开');
+                    }
+                }, busy ? 12000 : 8000);
             }
         });
         pc.addEventListener('connectionstatechange', () => {
@@ -1193,7 +1327,7 @@ function startHeartbeat() {
         if (!conn || conn.open !== true) { stopHeartbeat(); return; }
         if (_awaitingHeartbeatPong) return;
         _awaitingHeartbeatPong = true;
-        if (!_sendCtrl({ type: 'ping', ts: Date.now() })) { stopHeartbeat(); return; }
+        if (!_sendFeedback({ type: 'ping', ts: Date.now() })) { stopHeartbeat(); return; }
         // 文件传输期间控制消息会排在大量分片之后，延长超时并跳过失败计数
         const busyTransfer = fileTransferState.sending || fileTransferState.receiving || isBackpressured();
         heartbeatTimeout = setTimeout(() => {
@@ -1565,11 +1699,20 @@ function _failStartGate(err) {
 }
 function _awaitCompleteGate(timeoutMs) {
     return new Promise((resolve, reject) => {
+        // 落盘确认是一次性消息，丢包时发送端会干等 60s：周期探测让接收端重发确认
+        const probe = setInterval(() => {
+            if (!_completeGate) { clearInterval(probe); return; }
+            const probeMsg = { type: 'complete-probe', transferId: _activeTransfer?.transferId };
+            _sendCtrl(probeMsg);
+            _sendFeedback({ ...probeMsg });
+        }, COMPLETE_PROBE_MS);
         _completeGate = {
             resolve, reject,
+            probe,
             timer: setTimeout(() => {
                 if (!_completeGate) return;
                 _completeGate = null;
+                clearInterval(probe);
                 reject(_transferError('等待接收端落盘确认超时', 'COMPLETE_TIMEOUT'));
             }, timeoutMs)
         };
@@ -1580,6 +1723,7 @@ function _settleCompleteGate() {
     const g = _completeGate;
     _completeGate = null;
     clearTimeout(g.timer);
+    if (g.probe) clearInterval(g.probe);
     g.resolve();
 }
 function _failCompleteGate(err) {
@@ -1587,6 +1731,7 @@ function _failCompleteGate(err) {
     const g = _completeGate;
     _completeGate = null;
     clearTimeout(g.timer);
+    if (g.probe) clearInterval(g.probe);
     g.reject(err);
 }
 
@@ -1608,8 +1753,13 @@ function _cleanupSendState(notifyPeer = true, reason = '清理传输资源', cod
     if (_rejectSend) { _rejectSend(err); _rejectSend = null; }
     _bwEstimate = 0;
     _bwSamples = [];
+    _windowRamp = MIN_WINDOW;
+    _lastRateSample = 0;
+    _rateEma = 0;
+    _bestRateSample = 0;
     _rttMin = 0;
     _packetLossRate = 0;
+    _lostSeqs = new Set();
     _dupAckCount = 0;
     _lastAckedSeqForDup = -1;
     document.getElementById('sendProgress').classList.add('hidden');
@@ -1681,7 +1831,12 @@ function isBackpressured() {
     if (!conn || conn.open !== true) return true;
     if (typeof conn.bufferSize === 'number' && conn.bufferSize > Math.max(128, windowSize + 32)) return true;
     const dc = conn.dataChannel;
-    if (dc && typeof dc.bufferedAmount === 'number' && dc.bufferedAmount > 4 * 1024 * 1024) return true;
+    if (dc && typeof dc.bufferedAmount === 'number') {
+        // 阈值随在途窗口自适应：窗口放大后固定 4MB 会导致发送端长期空转
+        const chunkSize = (_activeTransfer && _activeTransfer.chunkSize) || CHUNK_SIZE || 16000;
+        const limit = Math.min(8 * 1024 * 1024, Math.max(4 * 1024 * 1024, windowSize * chunkSize * 2));
+        if (dc.bufferedAmount > limit) return true;
+    }
     return false;
 }
 
@@ -1690,15 +1845,42 @@ const sendTimeMap = new Map(); // seq -> send timestamp (ms)
 
 // 依据实测吞吐与 RTT 自适应滑动窗口（BDP / 分片大小）和重传超时
 // P1: BBR 风格带宽估算 + 动态窗口 + 丢包感知
+// 速率探测：突破近期最佳速率说明链路还有余量 → 放大窗口探测；速率回落 → 收缩
+// 平滑速率只用于判断回落，直接用瞬时速率与历史最佳比较才能捕捉到窗口放大带来的提升
+function _adaptWindowByRate(rate) {
+    if (!rate || rate <= 0) return;
+    const ema = _rateEma > 0 ? _rateEma * 0.7 + rate * 0.3 : rate;
+    const prevEma = _rateEma;
+    _rateEma = ema;
+    const best = _bestRateSample;
+    _bestRateSample = Math.max(rate, best * 0.97);
+    if (!prevEma || prevEma <= 0) return;
+    if (isBackpressured() && _packetLossRate > 0.15) {
+        _windowRamp = Math.max(MIN_WINDOW, Math.floor(_windowRamp * 0.8));
+        return;
+    }
+    // 丢包明显时放大窗口只会让更多分片在途待重传，反而拖慢有效吞吐
+    if (_packetLossRate > 0.08) return;
+    if (best > 0 && rate > best * 1.03) {
+        _windowRamp = Math.min(MAX_WINDOW, Math.max(_windowRamp + 1, Math.ceil(_windowRamp * 1.25)));
+        return;
+    }
+    if (ema < prevEma * 0.8) {
+        _windowRamp = Math.max(MIN_WINDOW, Math.floor(_windowRamp * 0.85));
+    }
+}
 function updateTransferWindow() {
+    // RTO 用当前 RTT（EMA）推导：最小 RTT 只适合算 BDP，链路劣化时最小值会严重低估重传间隔
+    if (_rttCur > 0) {
+        _rto = Math.max(500, Math.min(4000, Math.round(_rttCur * 2500 + 250)));
+    }
     if (_transferRtt > 0) {
-        _rto = Math.max(600, Math.min(4000, Math.round(_transferRtt * 4000)));
-        // P1: 维护最小 RTT 样本，用于 BBR 风格估算
+        // P1: 维护最小 RTT 样本，用于 BBR 风格估算（未测量时不得用默认值参与）
         if (_rttMin === 0 || _transferRtt < _rttMin) {
             _rttMin = _transferRtt;
         }
     }
-    
+
     // P1: BBR 风格 deliveryRate 计算 - 使用 ACK 到达时的字节增量 / 时间间隔
     if (_transferAckRate > 0 && _transferRtt > 0) {
         const now = Date.now();
@@ -1712,26 +1894,28 @@ function updateTransferWindow() {
         _bwEstimate = Math.max(..._bwSamples.map(s => s.rate));
     }
     
-    // 基于 BBR 风格估算计算目标窗口：BDP = bwEstimate * minRtt
+    // 基于 BBR 风格估算计算目标窗口：BDP = bwEstimate * minRtt（bwEstimate 为字节/秒，RTT 为秒）
     const activeChunkSize = (_activeTransfer && _activeTransfer.chunkSize) || CHUNK_SIZE || 16000;
     let desired = MIN_WINDOW;
     if (_bwEstimate > 0 && _rttMin > 0) {
-        const bdp = _bwEstimate * (_rttMin / 1000); // bytes
+        const bdp = _bwEstimate * _rttMin; // bytes
         desired = Math.round(bdp / activeChunkSize);
-    } else if (_transferAckRate > 0 && _transferRtt > 0) {
+    } else if (_transferAckRate > 0 && _rttCur > 0) {
         // 回退到原有逻辑
-        const bdp = _transferAckRate * _transferRtt;
+        const bdp = _transferAckRate * _rttCur;
         desired = Math.round(bdp / activeChunkSize);
     }
     
-    // P1: 丢包感知 - 丢包率高时降低窗口
+    // P1: 丢包感知 - 丢包率高时降低窗口（最多收敛到一半，避免中继链路上越丢越慢）
     if (_packetLossRate > 0.05) {
-        desired = Math.round(desired * (1 - _packetLossRate));
+        desired = Math.round(desired * Math.max(0.5, 1 - _packetLossRate));
     }
     
     // 以 4MB 在途为内存上限，避免高 BDP 下窗口过大导致内存膨胀
     const memCap = Math.max(MIN_WINDOW, Math.floor((4 * 1024 * 1024) / activeChunkSize));
     desired = Math.max(MIN_WINDOW, Math.min(MAX_WINDOW, memCap, desired));
+    // 探测窗口：BDP 估算受当前窗口限制会形成固定点，需保留主动放大后的余量
+    if (_windowRamp > desired) desired = Math.min(_windowRamp, memCap);
     
     // 通话中适度收敛窗口（真正的带宽让路由发送端令牌桶完成）
     if (isInCall) desired = Math.max(16, Math.min(desired, 48));
@@ -1747,9 +1931,9 @@ function adjustChunkSize() {
     const baseChunkSize = 16000;
     let newChunkSize = baseChunkSize;
     
-    // RTT > 100ms: 减小分片以减少重传开销
-    if (_rttMin > 100) {
-        newChunkSize = Math.max(4000, Math.round(baseChunkSize * (100 / _rttMin)));
+    // RTT > 120ms（秒单位）: 减小分片以减少重传开销
+    if (_rttMin > 0.12) {
+        newChunkSize = Math.max(4000, Math.round(baseChunkSize * (0.12 / _rttMin)));
     }
     // 丢包率 > 2%: 进一步减小
     if (_packetLossRate > 0.02) {
@@ -1857,8 +2041,13 @@ function sendFileViaP2P(entry) {
             _ackWindowBytes = 0;
             _bwEstimate = 0;
             _bwSamples = [];
+            _windowRamp = MIN_WINDOW;
+            _lastRateSample = 0;
+            _rateEma = 0;
+            _bestRateSample = 0;
             _rttMin = 0;
             _packetLossRate = 0;
+            _lostSeqs = new Set();
             sendTimeMap.clear();
             _sendRate = 0;
             _sendRateBytes = 0;
@@ -1875,7 +2064,17 @@ function sendFileViaP2P(entry) {
                 _transferAckRate = netSnap.bandwidth / 8;
                 updateTransferWindow();
             }
-            _rto = Math.max(600, Math.min(4000, Math.round(_transferRtt * 4000)));
+            // 数据通道自身的路径 RTT 优先：媒体通道的 RTT 与文件链路无关
+            if (_dataPath.rtt > 0) {
+                _transferRtt = _dataPath.rtt;
+                _rttMin = _dataPath.rtt;
+                _rttCur = _dataPath.rtt;
+            }
+            if (_rttCur > 0) _rto = Math.max(500, Math.min(4000, Math.round(_rttCur * 2500 + 250)));
+            if (_dataPath.label && _dataPath.label !== '未知') {
+                const rttText = _dataPath.rtt > 0 ? ` · RTT ${Math.round(_dataPath.rtt * 1000)}ms` : '';
+                addLog(`📡 传输链路: ${_dataPath.label}${rttText}`, 'system');
+            }
 
             // 递增而非随机：连续传输不会复用同一个 7-bit ID
             _frameTransferId = (_frameTransferId % 127) + 1;
@@ -1950,7 +2149,7 @@ function sendFileViaP2P(entry) {
             // 传输期间定期探测 RTT（用于自适应窗口与重传超时）
             window._transferRttTimer = setInterval(() => {
                 if (fileTransferState.sending && conn && conn.open === true) {
-                    _sendCtrl({ type: 'ping', ts: Date.now() });
+                    _sendFeedback({ type: 'ping', ts: Date.now() });
                 }
             }, 2000);
 
@@ -2860,6 +3059,7 @@ async function handleFileStart(info) {
         fileTransferState.receivedCount = 0;
         fileTransferState.receivedSize = 0;
         fileTransferState._lastCumulAck = -1;
+        fileTransferState._sackSet = new Set();
         fileTransferState._lastSentAck = -1;
         fileTransferState._nextStreamSeq = 0;
         fileTransferState._chunkSize = chunkSize;
@@ -2868,6 +3068,7 @@ async function handleFileStart(info) {
         fileTransferState._lastFeedbackAt = 0;
         fileTransferState._lastAckAdvanceAt = Date.now();
         fileTransferState._maxSeenSeq = -1;
+        fileTransferState._gapSeen = new Map();
         fileTransferState._writeChain = null;
         fileTransferState._pendingWrites = 0;
         fileTransferState._writeFailed = false;
@@ -2983,6 +3184,7 @@ async function handleFileStart(info) {
                     _deletePartialRecord(info.fileId).catch(() => {});
                     if (resumeRec.opfsName) _removeOpfsFile(resumeRec.opfsName);
                     fileTransferState._lastCumulAck = -1;
+                    fileTransferState._sackSet = new Set();
                     fileTransferState._nextStreamSeq = 0;
                     fileTransferState.receivedCount = 0;
                     fileTransferState.receivedSize = 0;
@@ -3014,6 +3216,7 @@ async function handleFileStart(info) {
                     addLog(`落盘续传不可用，将从头接收：${e.message}`, 'warning');
                     _deletePartialRecord(info.fileId).catch(() => {});
                     fileTransferState._lastCumulAck = -1;
+                    fileTransferState._sackSet = new Set();
                     fileTransferState._nextStreamSeq = 0;
                     fileTransferState.receivedCount = 0;
                     fileTransferState.receivedSize = 0;
@@ -3124,7 +3327,8 @@ async function handleFileStart(info) {
 }
 
 // 从乱序缓存中找出累计确认点之后的所有空洞
-function _collectMissingSeqs(maxCount) {
+// 缺口需持续存在才计入：无序通道上的乱序会短暂出现空洞，直接上报会让丢包率虚高
+function _collectMissingSeqs(maxCount, minAgeMs) {
     const expected = fileTransferState._lastCumulAck + 1;
     const missing = [];
     const chunks = fileTransferState.receivedChunks;
@@ -3133,13 +3337,31 @@ function _collectMissingSeqs(maxCount) {
     // 每 60ms 展开并排序全部 key 会把手机主线程拖死
     const limit = Math.max(maxCount * 4, 256);
     const end = Math.min((fileTransferState._maxSeenSeq ?? -1) + 1, expected + limit);
+    const now = Date.now();
+    const gapSeen = fileTransferState._gapSeen || (fileTransferState._gapSeen = new Map());
     for (let seq = expected; seq < end && missing.length < maxCount; seq++) {
-        if (!chunks.has(seq)) missing.push(seq);
+        if (chunks.has(seq)) { gapSeen.delete(seq); continue; }
+        const first = gapSeen.get(seq);
+        if (first === undefined) {
+            gapSeen.set(seq, now);
+            if (!minAgeMs) { missing.push(seq); continue; }
+            continue;
+        }
+        if (minAgeMs && now - first < minAgeMs) continue;
+        missing.push(seq);
     }
     return missing;
 }
 
 // 高频反馈：累计 ACK + 明确缺口列表，即使首片丢失也能立刻让发送端补发
+// 反馈节奏自适应：RTT 越高，固定 60ms 的 ACK 节流就越会拖慢吞吐（窗口被抽干）
+// 取 RTT/4 作为基础节流，限制在 15~60ms；RTT 未知时退回默认 ACK_FEEDBACK_MS
+function _feedbackIntervalMs() {
+    const rttMs = (_transferRtt || 0) * 1000;
+    if (!rttMs || rttMs <= 0) return ACK_FEEDBACK_MS;
+    return Math.max(15, Math.min(ACK_FEEDBACK_MS, Math.round(rttMs / 4)));
+}
+
 function _sendChunkFeedback(force, missing) {
     const now = Date.now();
     const lastSeq = fileTransferState._lastCumulAck;
@@ -3149,16 +3371,24 @@ function _sendChunkFeedback(force, missing) {
     const finished = atTail && (fileTransferState._lastSentAck ?? -1) < lastSeq;
     const tailRepeat = atTail && !finished &&
         (now - (fileTransferState._lastFeedbackAt || 0) >= ACK_PROBE_INTERVAL);
-    const interval = isInCall ? 160 : ACK_FEEDBACK_MS;
+    const interval = isInCall ? 160 : _feedbackIntervalMs();
     const advanced = lastSeq - (fileTransferState._lastSentAck ?? -1);
-    // 累计推进较多时立即 ACK，避免固定 60ms 节流限制高带宽链路
-    const quickAck = advanced >= MAX_QUICK_ACK_CHUNKS;
+    // 快 ACK 阈值跟随在途分片数：窗口越大越需要及时反馈，否则发送端窗口被抽干
+    const inflight = Math.max(1, (fileTransferState._maxSeenSeq ?? 0) - lastSeq + 1);
+    const quickThreshold = Math.max(2, Math.min(MAX_QUICK_ACK_CHUNKS, Math.ceil(inflight / 4)));
+    const quickAck = advanced >= quickThreshold;
     if (!force && !finished && !tailRepeat && !quickAck && !missing &&
         now - (fileTransferState._lastFeedbackAt || 0) < interval) return;
-    const gaps = missing || _collectMissingSeqs(MAX_NACK_SEQS);
+    const gaps = missing || _collectMissingSeqs(MAX_NACK_SEQS, GAP_REPORT_MIN_MS);
     if (!force && !finished && !tailRepeat && !quickAck && gaps.length === 0 && advanced < 1) return;
     fileTransferState._lastFeedbackAt = now;
-    if (_sendCtrl({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: atTail, transferId: fileTransferState._transferId })) {
+    // 携带 SACK（乱序已收分片），让发送端逐片释放窗口槽位，解除累计 ACK 的队头阻塞
+    const sackSet = fileTransferState._sackSet;
+    let sack = null;
+    if (sackSet && sackSet.size) {
+        sack = Array.from(sackSet).sort((a, b) => a - b).slice(0, MAX_SACK_SEQS);
+    }
+    if (_sendFeedback({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: atTail, sack, transferId: fileTransferState._transferId })) {
         fileTransferState._lastSentAck = lastSeq;
     }
 }
@@ -3181,7 +3411,7 @@ function handleFileChunk(frame) {
 
     // CRC32 校验
     if (crc32(data) !== frame.crc) {
-        _sendCtrl({ type: 'chunk-nack', seq, transferId: fileTransferState._transferId });
+        _sendFeedback({ type: 'chunk-nack', seq, transferId: fileTransferState._transferId });
         return;
     }
 
@@ -3217,7 +3447,7 @@ function handleFileChunk(frame) {
         const gaps = _collectMissingSeqs(MAX_NACK_SEQS);
         if (!gaps.includes(seq)) gaps.unshift(seq);
         fileTransferState._nackAt = now;
-        _sendCtrl({ type: 'chunk-nack', seq, seqs: gaps, transferId: fileTransferState._transferId });
+        _sendFeedback({ type: 'chunk-nack', seq, seqs: gaps, transferId: fileTransferState._transferId });
         _sendChunkFeedback(true, gaps);
         return;
     }
@@ -3232,7 +3462,7 @@ function handleFileChunk(frame) {
             fileTransferState._lastRecvProgressAt = Date.now();
         }
         fileTransferState._nackAt = now;
-        _sendCtrl({ type: 'chunk-nack', seq, transferId: fileTransferState._transferId });
+        _sendFeedback({ type: 'chunk-nack', seq, transferId: fileTransferState._transferId });
         _sendChunkFeedback(false);
         return;
     }
@@ -3245,6 +3475,13 @@ function handleFileChunk(frame) {
             fileTransferState._lastCumulAck++;
         }
         if (fileTransferState._lastCumulAck !== before) fileTransferState._lastAckAdvanceAt = Date.now();
+        // 累计确认已覆盖的乱序分片不再需要单独 SACK
+        const sackSet = fileTransferState._sackSet;
+        if (sackSet) for (const s of sackSet) if (s <= fileTransferState._lastCumulAck) sackSet.delete(s);
+    } else {
+        // 乱序到达：登记 SACK，发送端可据此释放窗口槽位，避免单个缺口阻塞整条流水线
+        const sackSet = fileTransferState._sackSet || (fileTransferState._sackSet = new Set());
+        sackSet.add(seq);
     }
 
     if (streaming) {
@@ -3300,7 +3537,7 @@ function handleFileChunk(frame) {
         const gaps = _collectMissingSeqs(MAX_NACK_SEQS);
         if (gaps.length) {
             fileTransferState._nackAt = now;
-            _sendCtrl({ type: 'chunk-nack', seq: gaps[0], seqs: gaps, transferId: fileTransferState._transferId });
+            _sendFeedback({ type: 'chunk-nack', seq: gaps[0], seqs: gaps, transferId: fileTransferState._transferId });
         }
     }
     _sendChunkFeedback(false);
@@ -3446,7 +3683,9 @@ async function handleFileComplete() {
     }
 
     // 数据已 durable 落盘并通过校验，通知发送端真正完成
+    // 双通道冗余：ctrl 与主数据通道是两条独立 PeerConnection，任一失效都不会卡住收尾
     _sendCtrl({ type: 'file-complete', transferId: fileTransferState._transferId });
+    _sendFeedback({ type: 'file-complete', transferId: fileTransferState._transferId });
 
     if (fileTransferState._recvWatchdog) {
         clearInterval(fileTransferState._recvWatchdog);
@@ -4423,6 +4662,18 @@ function toggleAudioRoute() {
 window.onNetworkTypeChanged = function (type) {
     addLog('📶 网络类型变化：' + type, 'system');
     if (window.Net && Net.notifyNetworkChanged) Net.notifyNetworkChanged('Android 网络回调');
+    const t = String(type || '').toLowerCase();
+    if (!t || t === 'unknown') return;
+    if (_lastNetType === t) return;
+    _lastNetType = t;
+    // 传输介质变化（WiFi↔蜂窝）意味着原 ICE 路径已失效，主动重建数据连接
+    // 发送队列会保留文件并按 fileId 续传，不会从头重传
+    if (!isConnected || !conn || isInCall) return;
+    setTimeout(() => {
+        if (!isConnected || !conn || conn.open !== true) return;
+        addLog('📶 网络介质已切换，重建数据连接（传输将自动续传）', 'warning');
+        try { conn.close(); } catch (e) {}
+    }, 1500);
 };
 
 function toggleMute() {

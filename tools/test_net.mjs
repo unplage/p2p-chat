@@ -174,7 +174,7 @@ function _flushMapPendingChunks() { _partialMapPending = []; return Promise.reso
 function _persistPartial() { return Promise.resolve(); }
 const MIN_WINDOW = 16;
 const MAX_WINDOW = 64;
-const CHUNK_SIZE = 16000;
+let CHUNK_SIZE = 16000;
 let sendWindow = new Map();
 let sendTimeMap = new Map();
 let fileTransferState = {
@@ -188,11 +188,13 @@ let fileTransferState = {
     fileInfo: { chunks: 20 }
 };
 let conn = { open: true, send(m) { globalThis.__sent.push(typeof m === 'string' ? JSON.parse(m) : m); } };
+let ctrlConn = null;
 function _sendCtrl(obj) { conn.send(JSON.stringify(obj)); return true; }
 let isConnected = true;
 let isInCall = false;
 let _rto = 1200;
 let _transferRtt = 0;
+let _rttCur = 0.08;
 let _transferAckRate = 0;
 let windowSize = 16;
 let _rejectSend = null;
@@ -209,6 +211,15 @@ let _bwEstimate = 0;
 let _bwSamples = [];
 let _rttMin = 0;
 let _packetLossRate = 0;
+let _lostSeqs = new Set();
+let _ackWindowStart = 0;
+let _ackWindowBytes = 0;
+let _peerDone = false;
+let _rateEma = 0;
+let _bestRateSample = 0;
+let _windowRamp = MIN_WINDOW;
+const GAP_REPORT_MIN_MS = 150;
+const MAX_SACK_SEQS = 64;
 const BW_SAMPLE_WINDOW = 10;
 function addLog() {}
 function buildChunkPacket(seq, data) { return { seq, data }; }
@@ -284,11 +295,11 @@ function _cleanupSendState(notifyPeer = true, reason = '清理传输资源', cod
 }
 `;
 const transferFns = [
-    '_acceptTransferMsg', '_collectMissingSeqs', '_sendChunkFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
+    '_acceptTransferMsg', '_collectMissingSeqs', '_sendChunkFeedback', '_sendFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
-    'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow',
+    'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow', 'adjustChunkSize',
     '_queueWrite', '_writeChunkData', '_queueChunkWrite', '_flushPendingWrites',
-    'handleFileChunk', 'fileIdOf', 'computeFileId'
+    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -296,10 +307,33 @@ const transferHarness = [
     transferSetup,
     ...transferFns,
     `globalThis.__x = {
-        sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-    _acceptTransferMsg,
+    sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
+    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate,
     tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf, computeFileId,
-    _failTransfer, _flushPendingWrites,
+    _failTransfer, _flushPendingWrites, updateTransferWindow,
+    get windowSize() { return windowSize; },
+    get _rto() { return _rto; },
+    get _bwEstimate() { return _bwEstimate; },
+    set _bwEstimate(v) { _bwEstimate = v; },
+    get _rttMin() { return _rttMin; },
+    set _rttMin(v) { _rttMin = v; },
+    get _rttCur() { return _rttCur; },
+    set _rttCur(v) { _rttCur = v; },
+    get _packetLossRate() { return _packetLossRate; },
+    set _packetLossRate(v) { _packetLossRate = v; },
+    get _lostSeqs() { return _lostSeqs; },
+    set _lostSeqs(v) { _lostSeqs = v; },
+    get _windowRamp() { return _windowRamp; },
+    set _windowRamp(v) { _windowRamp = v; },
+    get _rateEma() { return _rateEma; },
+    set _rateEma(v) { _rateEma = v; },
+    get _bestRateSample() { return _bestRateSample; },
+    set _bestRateSample(v) { _bestRateSample = v; },
+    get _transferRtt() { return _transferRtt; },
+    set _transferRtt(v) { _transferRtt = v; },
+    get _activeTransfer() { return _activeTransfer; },
+    set _activeTransfer(v) { _activeTransfer = v; },
+    get CHUNK_SIZE() { return CHUNK_SIZE; },
     get silentRetries() { return sendWindow.get(0)?.silentRetries; },
         get acks() { return globalThis.__sent.filter(m => m.type === 'chunk-ack-batch'); }
     };`
@@ -319,6 +353,7 @@ const X = transferSandbox.__x;
 for (let i = 1; i <= 15; i++) X.fileTransferState.receivedChunks.set(i, new Uint8Array([i]));
 X.fileTransferState._maxSeenSeq = 15;
 assert.deepStrictEqual([...X._collectMissingSeqs(32)], [0]);
+X.fileTransferState._gapSeen.set(0, Date.now() - 200); // 缺口已持续存在，反馈应点名
 X._sendChunkFeedback(true);
 const ack = X.acks[X.acks.length - 1];
 assert.strictEqual(ack.lastSeq, -1);
@@ -418,6 +453,66 @@ assert.strictEqual(finalAck.lastSeq, 4);
 assert.strictEqual(finalAck.done, true);
 assert.deepStrictEqual([...finalAck.missing], []);
 console.log('✓ 文件传输缺口反馈 / 重传计数防风暴 / 首片丢失恢复');
+
+// ---- SACK：乱序已收分片必须单独确认，发送端据此释放窗口槽位 ----
+X.fileTransferState.receivedChunks = new Map([[3, new Uint8Array([3])], [4, new Uint8Array([4])]]);
+X.fileTransferState._lastCumulAck = 1;
+X.fileTransferState._maxSeenSeq = 4;
+X.fileTransferState._lastSentAck = 1;
+X.fileTransferState._lastFeedbackAt = 0;
+X.fileTransferState._sackSet = new Set([3, 4]);
+transferSandbox.__sent.length = 0;
+X._sendChunkFeedback(true);
+const sackAck = X.acks[X.acks.length - 1];
+assert.ok(Array.isArray(sackAck.sack), 'ACK 必须携带 SACK 列表');
+assert.deepStrictEqual([...sackAck.sack], [3, 4], 'SACK 必须点名乱序已收分片');
+
+// 发送端收到 SACK 后释放对应窗口槽位（不必等累计 ACK，避免队头阻塞）
+X.sendWindow.set(3, { data: new Uint8Array([3]), silentRetries: 0, timer: null });
+X.sendWindow.set(4, { data: new Uint8Array([4]), silentRetries: 0, timer: null });
+X.fileTransferState._lastAckedSeq = 1;
+X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: 1, sack: [3, 4] });
+assert.ok(!X.sendWindow.has(3) && !X.sendWindow.has(4), 'SACK 必须立即释放窗口槽位');
+
+// ---- 反馈节奏自适应：RTT 越高，ACK 节流越短，避免窗口被抽干 ----
+X._transferRtt = 0;
+assert.strictEqual(X._feedbackIntervalMs(), 60, 'RTT 未知时退回默认节流');
+X._transferRtt = 0.2;
+assert.strictEqual(X._feedbackIntervalMs(), 50, 'RTT 200ms 时节流应取 RTT/4');
+X._transferRtt = 0.01;
+assert.strictEqual(X._feedbackIntervalMs(), 15, '低 RTT 时节流不得低于 15ms');
+
+// ---- 窗口探测：速率突破历史最佳才放大；丢包偏高时禁止放大 ----
+X._windowRamp = 16;
+X._rateEma = 0;
+X._bestRateSample = 0;
+X._packetLossRate = 0;
+X._adaptWindowByRate(1000);
+assert.strictEqual(X._windowRamp, 16, '首个速率样本不得放大窗口');
+X._bestRateSample = 1000;
+X._rateEma = 1000;
+X._adaptWindowByRate(1200);
+assert.ok(X._windowRamp > 16, '速率突破历史最佳必须放大窗口继续探测');
+const rampAfterGrowth = X._windowRamp;
+X._packetLossRate = 0.2;
+X._bestRateSample = 1000;
+X._rateEma = 1000;
+X._adaptWindowByRate(5000);
+assert.strictEqual(X._windowRamp, rampAfterGrowth, '丢包率偏高时不得继续放大窗口');
+
+// ---- 丢包统计去重：同一缺口重复上报只计一次 ----
+X._lostSeqs = new Set();
+X._packetLossRate = 0;
+X.fileTransferState.sending = true;
+X.sendWindow.set(7, { data: new Uint8Array([7]), silentRetries: 0, lastNackAt: 0, nackResends: 0, timer: null });
+X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: 6, missing: [7] });
+const lossAfterFirst = X._packetLossRate;
+assert.ok(lossAfterFirst > 0, '首次缺口必须计入丢包率');
+assert.ok(X._lostSeqs.has(7), '缺口序号必须登记，避免重复计数');
+X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: 6, missing: [7] });
+assert.ok(X._packetLossRate <= lossAfterFirst, '同一缺口重复上报不得放大丢包率');
+
+console.log('✓ SACK 选择确认 / 反馈节奏自适应 / 窗口探测 / 丢包统计去重');
 
 // ---- 可控定时器：重放真实 NACK 风暴 / 重复分片 / 落盘校验 ----
 let clock = 0, timerId = 0;
@@ -582,6 +677,26 @@ X.requestResend(5, 0);
 assert.strictEqual(transferSandbox.__sent.length, 0, '背压期间应排队而非立即重传');
 X.conn.dataChannel = null;
 console.log('✓ transferId 控制消息 / fileId 盐 / Map 降级缓存 / 背压 NACK');
+
+// ---- 窗口与 RTO 单位回归：BDP 必须是「字节/秒 × 秒」，否则窗口永远停在下限 ----
+X._activeTransfer = { fileId: 'f1', file: null, chunkSize: 16000, startedAt: 0 };
+X._bwEstimate = 4 * 1024 * 1024; // 4MB/s
+X._rttMin = 0.2;                  // 200ms（秒）
+X._rttCur = 0.2;
+X._packetLossRate = 0;
+X.updateTransferWindow();
+assert.ok(X.windowSize > 16, `高 BDP 链路窗口必须能超过下限，实际 ${X.windowSize}`);
+assert.strictEqual(X._rto, 750, 'RTO 应由当前 RTT 推导：0.2s → 750ms');
+// 低 RTT 链路 RTO 不得低于 500ms 下限
+X._rttCur = 0.05;
+X.updateTransferWindow();
+assert.strictEqual(X._rto, 500, 'RTO 下限为 500ms');
+// 高 RTT 链路应缩小分片，减少丢包重传代价
+X._transferRtt = 0.4;
+X._rttMin = 0.4;
+X.updateTransferWindow();
+assert.ok(X.CHUNK_SIZE < 16000, '高 RTT 必须触发分片降档');
+console.log('✓ 滑动窗口 BDP 单位 / RTO 推导 / 高 RTT 分片降档');
 
 // ---- ICE 重协商：必须经数据通道交换 SDP，且只由一方发起 ----
 const iceSent = [];
