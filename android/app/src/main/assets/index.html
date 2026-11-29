@@ -461,7 +461,7 @@ const MIN_WINDOW = 16;         // 滑动窗口下限（提高以填充高 BDP �
 const MAX_WINDOW = 256;        // 滑动窗口上限（高 BDP 链路；1MB→4MB 在途）
 const MAX_CHUNK_RETRIES = 10;  // 静默超时重传上限（NACK 触发的快速重传不计入）
 const MAX_NACK_SEQS = 32;      // 单次反馈最多携带的缺口数量
-const MAX_SACK_SEQS = 64;      // 单次反馈最多携带的选择确认（SACK）分片数
+const MAX_SACK_SEQS = 256;     // 必须 ≥ MAX_WINDOW：累计 ACK 卡住时窗口内所有乱序分片都要能被 SACK 覆盖
 const GAP_REPORT_MIN_MS = 150; // 缺口持续多久才上报（过滤无序通道的瞬时乱序）
 const ACK_FEEDBACK_MS = 60;    // 接收端反馈最小间隔
 const MAX_PENDING_WRITES = 64; // 写盘链最大待处理数，用于向发送端施加背压
@@ -2369,7 +2369,9 @@ function sendFileViaP2P(entry) {
                         return;
                     }
 
-                    if (nowTs - lastWindowProgressAt > PUMP_ABSOLUTE_TIMEOUT) {
+                    // SACK 也算进展：只认累计 ACK 会在"累计卡住但字节仍在确认"时误判 STALL
+                    const lastAnyProgress = Math.max(lastWindowProgressAt, lastProgressAt);
+                    if (nowTs - lastAnyProgress > PUMP_ABSOLUTE_TIMEOUT) {
                         _failTransfer('传输卡死：60秒无窗口进展', `❌ 传输卡死：${Math.round((nowTs - lastWindowProgressAt) / 1000)}秒无ACK推进`, true, 'STALL');
                         throw _sendAbortError || _transferError('传输卡死', 'STALL');
                     }
@@ -3042,6 +3044,11 @@ function _queueWrite(writeFn) {
         })
         .finally(() => {
             fileTransferState._pendingWrites = Math.max(0, fileTransferState._pendingWrites - 1);
+            // 队列排空后立刻补写背压期间缓存的分片：否则 _lastCumulAck 卡在背压点，
+            // 只能等 NACK→重传来回恢复（慢且可能一直失败）→ 发送端累计 ACK 永远不动
+            if (fileTransferState.receiving && fileTransferState._pendingWrites < MAX_PENDING_WRITES / 2) {
+                _promoteAfterDrain();
+            }
             if (fileTransferState.receiving && !_checkpointing &&
                 fileTransferState._pendingWrites === 0 &&
                 (fileTransferState._opfsHandle || fileTransferState._fsaHandle) &&
@@ -3050,6 +3057,32 @@ function _queueWrite(writeFn) {
             }
         });
     return true;
+}
+
+// 写盘队列排空后：把 _nextStreamSeq 起的连续缓存分片补写，并推进累计 ACK。
+// 流式模式下到达但未入队的分片会滞留在 receivedChunks，_lastCumulAck 不推进，
+// 发送端就永远收不到累计确认（表现为"初期快、随后卡死、60 秒后突然终止"）。
+function _promoteAfterDrain() {
+    if (!fileTransferState.receiving || fileTransferState._writeFailed) return;
+    if (!(fileTransferState.useStream || fileTransferState.useAndroidStream)) return;
+    const chunks = fileTransferState.receivedChunks;
+    if (!chunks) return;
+    while (chunks.has(fileTransferState._nextStreamSeq)) {
+        const seq = fileTransferState._nextStreamSeq;
+        const data = chunks.get(seq);
+        if (!_queueChunkWrite(data)) return; // 队列又满或检查点中，等下一次排空
+        chunks.delete(seq);
+        fileTransferState._nextStreamSeq++;
+    }
+    // 已到达且已入队的分片连续前缀 = _nextStreamSeq - 1，累计 ACK 可安全推进
+    const adv = fileTransferState._nextStreamSeq - 1;
+    if (adv > fileTransferState._lastCumulAck) {
+        fileTransferState._lastCumulAck = adv;
+        fileTransferState._lastAckAdvanceAt = Date.now();
+        const sackSet = fileTransferState._sackSet;
+        if (sackSet) for (const s of sackSet) if (s <= adv) sackSet.delete(s);
+        _sendChunkFeedback(true); // 立即把推进后的累计 ACK 告知发送端
+    }
 }
 
 // 统一落盘入口：流式写入 / Android 桥接；Map 降级时为空操作

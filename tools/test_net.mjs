@@ -300,7 +300,7 @@ const transferFns = [
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
     'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow', 'adjustChunkSize',
     '_queueWrite', '_writeChunkData', '_queueChunkWrite', '_flushPendingWrites',
-    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle', '_alignChunks'
+    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle', '_alignChunks', '_promoteAfterDrain'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -309,7 +309,7 @@ const transferHarness = [
     ...transferFns,
     `globalThis.__x = {
     sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate, _alignChunks,
+    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate, _alignChunks, _promoteAfterDrain,
     tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf, computeFileId,
     _failTransfer, _flushPendingWrites, updateTransferWindow,
     get windowSize() { return windowSize; },
@@ -573,6 +573,45 @@ console.log('✓ SACK 选择确认 / 反馈节奏自适应 / 窗口探测 / 丢�
     X.tryResendChunk(3);
     assert.strictEqual(X.fileTransferState.sending, false, '数据停滞且重传超限必须按断线处理');
     console.log('✓ 数据活性守卫（链路流动不拆链 / 真停滞才断线续传）');
+}
+
+// ---- 写盘背压恢复：队列排空后必须补写缓存分片并推进累计 ACK（否则发送端永远收不到确认） ----
+{
+    X.fileTransferState.receiving = true;
+    X.fileTransferState.useStream = true;
+    X.fileTransferState.useAndroidStream = false;
+    X.fileTransferState._writeFailed = false;
+    X.fileTransferState._pendingWrites = 0;
+    X.fileTransferState._writtenSize = 0;
+    X.fileTransferState._writePosition = 0;
+    X.fileTransferState.writable = { write() { return Promise.resolve(); } };
+    // 背压现场：期望片 0 被缓存，1、2 乱序到达，累计 ACK 卡在 -1
+    X.fileTransferState.receivedChunks = new Map([
+        [0, new Uint8Array([0])], [1, new Uint8Array([1])], [2, new Uint8Array([2])]
+    ]);
+    X.fileTransferState._lastCumulAck = -1;
+    X.fileTransferState._nextStreamSeq = 0;
+    X.fileTransferState._sackSet = new Set([1, 2]);
+    X.fileTransferState._lastSentAck = -1;
+    X.fileTransferState._lastFeedbackAt = 0;
+    X.fileTransferState._maxSeenSeq = 2;
+    transferSandbox.__sent.length = 0;
+    X._promoteAfterDrain();
+    assert.strictEqual(X.fileTransferState._lastCumulAck, 2, '背压排空后累计 ACK 必须推进到 2');
+    assert.strictEqual(X.fileTransferState.receivedChunks.size, 0, '缓存分片必须补写并清空');
+    assert.strictEqual(X.fileTransferState._nextStreamSeq, 3, '写游标必须推进到 3');
+    assert.strictEqual(X.fileTransferState._sackSet.size, 0, '已被累计确认覆盖的 SACK 必须清理');
+    const promoteAck = X.acks[X.acks.length - 1];
+    assert.ok(promoteAck && promoteAck.lastSeq === 2, '推进后必须立即把累计 ACK 告知发送端');
+    // 队列满时不得推进（保持背压语义）
+    X.fileTransferState._pendingWrites = 64;
+    X.fileTransferState.receivedChunks = new Map([[3, new Uint8Array([3])]]);
+    X.fileTransferState._nextStreamSeq = 3;
+    X.fileTransferState._lastCumulAck = 2;
+    X._promoteAfterDrain();
+    assert.strictEqual(X.fileTransferState._lastCumulAck, 2, '队列满时不得推进累计 ACK');
+    assert.strictEqual(X.fileTransferState.receivedChunks.has(3), true, '队列满时分片必须保留在缓存');
+    console.log('✓ 写盘背压恢复（排空即补写推进 / 队列满保持背压）');
 }
 
 // ---- 可控定时器：重放真实 NACK 风暴 / 重复分片 / 落盘校验 ----
