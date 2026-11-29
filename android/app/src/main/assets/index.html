@@ -385,6 +385,7 @@ let _dataPath = { type: 'unknown', label: '未知', rtt: 0, bitrate: 0, at: 0 };
 let _dataProbeTimer = null;
 let _dataProbeBusy = false;
 let _lastNetType = null;
+let _lastDataActivity = 0;   // 主数据通道最近一次收到数据的时刻（数据活性优先于 ICE 状态）
 let _ackWindowStart = 0;     // 吞吐统计窗口起点
 let _ackWindowBytes = 0;     // 吞吐统计窗口基准字节数
 let _activeTransfer = null;  // 当前传输上下文 { fileId, file, chunkSize, startedAt }
@@ -813,6 +814,16 @@ function bindPeerCallHandler(p) {
 // 统一注册数据连接监听：支持通话中由任一方发起的数据通道重连
 function bindPeerConnectionHandler(p) {
     if (!p) return;
+    // 信令断开不影响已建立的数据通道，但必须恢复信令：否则 peer.open 永远为 false，
+    // 控制通道与新连接都无法建立，最终只能靠整链重连
+    p.on('disconnected', () => {
+        if (peer !== p || _reconnectTimer || p.destroyed) return;
+        addLog('📶 信令断开，正在恢复...', 'system');
+        setTimeout(() => {
+            if (peer !== p || !p.disconnected || p.destroyed) return;
+            try { p.reconnect(); } catch (e) { console.warn('信令重连失败', e); }
+        }, 1000);
+    });
     p.on('connection', (incoming) => {
         if (incoming && incoming.label === 'p2p-ctrl') {
             _bindControlConnection(incoming);
@@ -1248,6 +1259,7 @@ function setupConnection(connection) {
     });
 
     conn.on('data', (data) => {
+        _lastDataActivity = Date.now(); // 数据到达即证明链路活着，ICE 状态可能滞后或误报
         const buffer = toArrayBuffer(data);
         if (buffer) {
             const frame = parseFrame(buffer);
@@ -1321,14 +1333,20 @@ function setupConnection(connection) {
             }
             if (s === 'failed') reconnect('失败');
             else if (s === 'disconnected' && !disconnectWatch) {
-                // 传输中给予更长的宽限期：短暂抖动不必打断，链路确实死亡时也要比重连看门狗快
+                // 蜂窝网切换时 ICE 常误报 disconnected，而数据仍在流动。
+                // 数据活性优先：只要最近 5 秒内有数据到达就继续观察，绝不拆链；
+                // 只有 ICE 断开且数据确实停了（链路真死）才重连。
                 const busy = fileTransferState.sending || fileTransferState.receiving;
-                disconnectWatch = setTimeout(() => {
+                const check = () => {
                     disconnectWatch = null;
-                    if (pc.iceConnectionState === 'disconnected') {
-                        reconnect('断开');
+                    if (pc.iceConnectionState !== 'disconnected') return;
+                    if (Date.now() - _lastDataActivity < 5000) {
+                        disconnectWatch = setTimeout(check, 5000);
+                        return;
                     }
-                }, busy ? 12000 : 8000);
+                    reconnect('断开');
+                };
+                disconnectWatch = setTimeout(check, busy ? 30000 : 8000);
             }
         });
         pc.addEventListener('connectionstatechange', () => {
@@ -1814,7 +1832,15 @@ function tryResendChunk(seq) {
     }
     entry.silentRetries++;
     if (entry.silentRetries > MAX_CHUNK_RETRIES) {
-        // 视为链路断开而非文件本身失败：保留队列，重连后继续
+        // 数据仍在到达说明链路活着（只是该分片的反馈丢了），不拆链，降频继续重试；
+        // 数据也停了才是真断线，此时保留队列、重连后按 fileId 续传
+        if (Date.now() - _lastDataActivity < 15000) {
+            entry.silentRetries = MAX_CHUNK_RETRIES;
+            entry.timer = setTimeout(() => {
+                if (sendWindow.has(seq)) tryResendChunk(seq);
+            }, 8000);
+            return;
+        }
         _failTransfer('分片重传超过限制', `分片 ${seq} 重传超限，链路可能已断开`, false, 'CONNECTION_LOST');
         try { if (conn) conn.close(); } catch (e) {}
         return;

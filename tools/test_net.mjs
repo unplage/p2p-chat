@@ -212,6 +212,7 @@ let _bwSamples = [];
 let _rttMin = 0;
 let _packetLossRate = 0;
 let _lostSeqs = new Set();
+let _lastDataActivity = 0;
 let _ackWindowStart = 0;
 let _ackWindowBytes = 0;
 let _peerDone = false;
@@ -323,6 +324,8 @@ const transferHarness = [
     set _packetLossRate(v) { _packetLossRate = v; },
     get _lostSeqs() { return _lostSeqs; },
     set _lostSeqs(v) { _lostSeqs = v; },
+    get _lastDataActivity() { return _lastDataActivity; },
+    set _lastDataActivity(v) { _lastDataActivity = v; },
     get _windowRamp() { return _windowRamp; },
     set _windowRamp(v) { _windowRamp = v; },
     get _rateEma() { return _rateEma; },
@@ -552,6 +555,24 @@ console.log('✓ SACK 选择确认 / 反馈节奏自适应 / 窗口探测 / 丢�
         expect += p.length;
     }
     console.log('✓ 分片边界恒对齐（任意长度流读取 / 续传重读不会产生字节空洞）');
+}
+
+// ---- 数据活性守卫：链路还在流动时，重传超限不得拆链（蜂窝切换误报的兜底） ----
+{
+    X.fileTransferState.sending = true;
+    X.sendWindow.clear();
+    X.sendWindow.set(3, { data: new Uint8Array([3]), silentRetries: 10, lastNackAt: 0, nackResends: 0, timer: null });
+    X._lastDataActivity = Date.now(); // 数据刚到达 → 链路活着
+    transferSandbox.__sent.length = 0;
+    X.tryResendChunk(3);
+    assert.strictEqual(X.fileTransferState.sending, true, '数据仍在流动时重传超限不得关闭连接');
+    assert.strictEqual(X.sendWindow.has(3), true, '数据仍在流动时不得丢弃窗口条目');
+    // 数据彻底停滞 → 才允许按断线处理（关闭连接、保留队列续传）
+    X._lastDataActivity = Date.now() - 60000;
+    X.sendWindow.set(3, { data: new Uint8Array([3]), silentRetries: 10, lastNackAt: 0, nackResends: 0, timer: null });
+    X.tryResendChunk(3);
+    assert.strictEqual(X.fileTransferState.sending, false, '数据停滞且重传超限必须按断线处理');
+    console.log('✓ 数据活性守卫（链路流动不拆链 / 真停滞才断线续传）');
 }
 
 // ---- 可控定时器：重放真实 NACK 风暴 / 重复分片 / 落盘校验 ----
