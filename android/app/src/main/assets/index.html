@@ -444,6 +444,9 @@ const COMPLETE_GATE_TIMEOUT = 60000;  // 等待接收端 durable 落盘确认
 const RECV_STALL_MS = 60000;        // 接收端无新分片判停滞
 const CALL_TRANSFER_BPS = 4 * 1024 * 1024; // 通话中文件发送限速（字节/秒），避免挤占语音
 const MAX_QUICK_ACK_CHUNKS = 16;    // 累计推进超过该片数时立即回 ACK，避免 60ms 节流限制吞吐
+const TAIL_STALL_MS = 10000;        // 只剩末尾分片未确认时，开始主动请求补 ACK 的等待时长
+const TAIL_FORCE_MS = 20000;        // 主动探测后仍无 ACK，按已确认字节强制收尾，避免卡在 98%
+const ACK_PROBE_INTERVAL = 2000;    // 末片 ACK 探测间隔
 
 // P1: BBR 风格带宽估算状态
 let _bwEstimate = 0;           // 当前带宽估算 (bytes/s)
@@ -479,6 +482,32 @@ function _acceptTransferMsg(msg) {
         (msg.type === 'file-error' && msg.side === 'receiver');
     const expected = fromReceiver ? _frameTransferId : fileTransferState._transferId;
     return expected !== 0 && msg.transferId === expected;
+}
+
+// 接收端失败通知：单次 file-error 走独立控制通道可能静默丢失，必须重试若干次
+let _fileErrorRetryTimer = null;
+let _fileErrorNotifyAt = 0;
+function _stopFileErrorRetry() {
+    if (_fileErrorRetryTimer) { clearTimeout(_fileErrorRetryTimer); _fileErrorRetryTimer = null; }
+}
+function _sendReceiverFileError(reason, code, force) {
+    const now = Date.now();
+    if (!force && now - _fileErrorNotifyAt < ACK_PROBE_INTERVAL) return;
+    _fileErrorNotifyAt = now;
+    const transferId = fileTransferState._transferId;
+    const payload = { type: 'file-error', reason, code, side: 'receiver', transferId };
+    _sendCtrl(payload);
+    _stopFileErrorRetry();
+    let tries = 0;
+    const retry = () => {
+        if (tries++ >= 5 || !fileTransferState._transferId || fileTransferState._transferId !== transferId) {
+            _fileErrorRetryTimer = null;
+            return;
+        }
+        _sendCtrl({ ...payload });
+        _fileErrorRetryTimer = setTimeout(retry, ACK_PROBE_INTERVAL);
+    };
+    _fileErrorRetryTimer = setTimeout(retry, ACK_PROBE_INTERVAL);
 }
 
 // ==================== 二进制帧协议 ====================
@@ -872,12 +901,16 @@ function handleControlMessage(msg) {
                 case 'file-end':
                     if (fileTransferState.receiving && _acceptTransferMsg(msg)) handleFileComplete();
                     break;
+                case 'file-ack-probe':
+                    // 发送端末片等待兜底：强制回一次当前累计 ACK / done 状态
+                    if (fileTransferState.receiving && _acceptTransferMsg(msg)) _sendChunkFeedback(true);
+                    break;
                 case 'file-error': {
                     if (!_acceptTransferMsg(msg)) break;
                     addLog(`⚠️ 对方文件传输出错: ${msg.reason}`, 'error');
                     if (msg.side === 'receiver' || (msg.side == null && fileTransferState.sending)) {
                         // 对方接收失败 → 中止我方发送
-                        if (fileTransferState.sending) _failTransfer(msg.reason || '对方传输出错', null, false, 'PEER_ERROR');
+                        if (fileTransferState.sending) _failTransfer(msg.reason || '对方传输出错', null, false, msg.code || 'PEER_ERROR');
                     } else {
                         // 对方发送失败 → 中止我方接收；可重试类错误保留续传点
                         const retryable = ['STALL', 'CONNECTION_LOST', 'COMPLETE_TIMEOUT', 'START_TIMEOUT', 'BUSY'].includes(msg.code);
@@ -1367,7 +1400,8 @@ async function processFileQueue() {
             updateFileQueueUI();
             return;
         }
-        if (code === 'BUSY' || code === 'START_TIMEOUT' || code === 'COMPLETE_TIMEOUT' || code === 'STALL') {
+        if (code === 'BUSY' || code === 'START_TIMEOUT' || code === 'COMPLETE_TIMEOUT' ||
+            code === 'STALL' || code === 'INCOMPLETE') {
             entry.attempts = (entry.attempts || 0) + 1;
             if (entry.attempts <= 3) {
                 isFileSendingActive = false;
@@ -1923,6 +1957,8 @@ function sendFileViaP2P(entry) {
             let lastProgressBytes = sentAckSize;
             let lastProgressReport = 0;
             let sendFailStreak = 0;
+            let tailStallSince = 0;
+            let tailProbeAt = 0;
             const reader = file.slice(startSeq * chunkSize).stream().getReader();
             let fileDone = false;
 
@@ -1997,6 +2033,37 @@ function sendFileViaP2P(entry) {
                     if (_lastAckedSeq > lastWindowProgressSeq) {
                         lastWindowProgressSeq = _lastAckedSeq;
                         lastWindowProgressAt = nowTs;
+                    }
+
+                    // 末片 ACK 死锁兜底：数据已全部发出、只剩少量窗口条目时主动请求接收端补 ACK。
+                    // 末片 done ACK 丢失后接收端不会补发，否则发送端会永远卡在 98% 直到 STALL。
+                    const tailPending = fileDone && _pendingChunks.length === 0 &&
+                        sendWindow.size > 0 && sendWindow.size <= 4;
+                    if (tailPending) {
+                        if (!tailStallSince) tailStallSince = nowTs;
+                    } else {
+                        tailStallSince = 0;
+                        tailProbeAt = 0;
+                    }
+                    if (tailStallSince && nowTs - tailStallSince >= TAIL_STALL_MS) {
+                        if (!tailProbeAt || nowTs - tailProbeAt >= ACK_PROBE_INTERVAL) {
+                            _sendCtrl({ type: 'file-ack-probe', transferId });
+                            tailProbeAt = nowTs;
+                            addLog('↻ 等待末片确认，已请求接收端补发 ACK', 'warning');
+                        }
+                        if (nowTs - tailStallSince >= TAIL_FORCE_MS) {
+                            for (const [seq, entry] of sendWindow) {
+                                clearTimeout(entry.timer);
+                                clearTimeout(entry.resendTimer);
+                                clearTimeout(entry.nackTimer);
+                                sentAckSize += entry.data.length;
+                                sendTimeMap.delete(seq);
+                                sendWindow.delete(seq);
+                            }
+                            _peerDone = true;
+                            addLog('⚠️ 末片确认超时，按已确认字节收尾', 'warning');
+                        }
+                        wakeWindowWaiters();
                     }
 
                     // 全部发出且窗口清空 → 通知接收端收尾，并等待 durable 落盘确认
@@ -2307,8 +2374,11 @@ function _buildPartialRecord() {
     const mode = _partialMode();
     const chunkSize = fileTransferState._chunkSize || info.chunkSize || CHUNK_SIZE;
     const durable = _partialDurableBytes();
-    // 已写字节可能止于最后一个不完整分片，用 ceil 得到已写分片数
-    const lastSeq = mode === 'map' ? fileTransferState._lastCumulAck : (durable > 0 ? Math.ceil(durable / chunkSize) - 1 : -1);
+    // 续传点必须与写入位置落在同一分片边界：向上取整会跳过半个分片，
+    // 之后从非对齐位置续写，最终落盘字节数会比文件短几个字节而误判"文件不完整"
+    const completedChunks = mode === 'map' ? 0 : Math.floor(durable / chunkSize);
+    const alignedBytes = completedChunks * chunkSize;
+    const lastSeq = mode === 'map' ? fileTransferState._lastCumulAck : (completedChunks > 0 ? completedChunks - 1 : -1);
     return {
         fileId: info.fileId,
         chunkSize,
@@ -2317,11 +2387,11 @@ function _buildPartialRecord() {
         type: info.type,
         mode,
         lastSeq,
-        writtenSize: mode === 'map' ? 0 : durable,
+        writtenSize: alignedBytes,
         opfsName: fileTransferState._opfsName || null,
         fsaHandle: mode === 'fsa' ? (fileTransferState._fsaHandle || null) : null,
         count: mode === 'map' ? fileTransferState.receivedCount : Math.max(0, lastSeq + 1),
-        recSize: mode === 'map' ? fileTransferState.receivedSize : durable,
+        recSize: mode === 'map' ? fileTransferState.receivedSize : alignedBytes,
         updatedAt: Date.now()
     };
 }
@@ -2453,7 +2523,14 @@ function _startReceiveTimers() {
         if (fileTransferState.receivedCount === 0) return;
         const total = fileTransferState.fileInfo?.chunks || 0;
         const expected = fileTransferState._lastCumulAck + 1;
-        if (total > 0 && expected >= total) return;
+        if (total > 0 && expected > total) return;
+        // 末片已收到时不能停止反馈：最后一次 done ACK 丢失会让发送端永远停在 98%
+        if (total > 0 && expected === total) {
+            if (Date.now() - (fileTransferState._lastFeedbackAt || 0) >= ACK_PROBE_INTERVAL) {
+                _sendChunkFeedback(true);
+            }
+            return;
+        }
         if (Date.now() - (fileTransferState._lastAckAdvanceAt || 0) > 1000) {
             _sendChunkFeedback(true, [expected]);
         }
@@ -2530,7 +2607,7 @@ function _discardPreservedPartial() {
 }
 
 // 统一中止接收：preservePartial=true 时保留已落盘/已缓存数据供断线续传
-function _abortReceive(reason, notifySender = true, preservePartial = false) {
+function _abortReceive(reason, notifySender = true, preservePartial = false, code) {
     if (!fileTransferState.receiving) return;
     fileTransferState.receiving = false;
     // 初始化中途断线时 useStream 可能尚未置位，但写入流已存在；统一按流式处理
@@ -2554,7 +2631,7 @@ function _abortReceive(reason, notifySender = true, preservePartial = false) {
     const card = document.getElementById('receivingCard');
     if (card) card.style.display = 'none';
     if (notifySender) {
-        _sendCtrl({ type: 'file-error', reason, side: 'receiver', transferId: fileTransferState._transferId });
+        _sendReceiverFileError(reason, code, true);
     }
 
     if (preservePartial) {
@@ -2581,13 +2658,14 @@ function _abortReceive(reason, notifySender = true, preservePartial = false) {
                     try {
                         if (fileTransferState._writeChain) { try { await fileTransferState._writeChain; } catch (e) {} }
                         const written = fileTransferState._writtenSize || 0;
+                        const completed = Math.floor(written / recBase.chunkSize);
                         const rec = Object.assign({}, recBase, {
-                            writtenSize: written,
-                            lastSeq: written > 0 ? Math.ceil(written / recBase.chunkSize) - 1 : -1,
+                            writtenSize: completed * recBase.chunkSize,
+                            lastSeq: completed > 0 ? completed - 1 : -1,
                             updatedAt: Date.now()
                         });
                         rec.count = Math.max(0, rec.lastSeq + 1);
-                        rec.recSize = written;
+                        rec.recSize = rec.writtenSize;
                         _partialReceive = rec;
                     } catch (e) {}
                     return _partialReceive;
@@ -2688,7 +2766,7 @@ function _queueWrite(writeFn) {
         .catch(err => {
             fileTransferState._writeFailed = true;
             addLog(`文件写入失败: ${err && err.message ? err.message : err}`, 'error');
-            _abortReceive('磁盘写入失败', true);
+            _abortReceive('磁盘写入失败', true, false, 'WRITE_ERROR');
         })
         .finally(() => {
             fileTransferState._pendingWrites = Math.max(0, fileTransferState._pendingWrites - 1);
@@ -2741,6 +2819,7 @@ async function handleFileStart(info) {
     }
     _fileStartLock = true;
     try {
+        _stopFileErrorRetry();
         // 上一次断线的 OPFS/FSA 检查点必须先完成，避免元数据/文件不一致
         if (_partialCheckpointPromise) {
             try { await _partialCheckpointPromise; } catch (e) {}
@@ -3065,18 +3144,21 @@ function _sendChunkFeedback(force, missing) {
     const now = Date.now();
     const lastSeq = fileTransferState._lastCumulAck;
     const totalChunks = fileTransferState.fileInfo?.chunks || 0;
-    const finished = totalChunks > 0 && lastSeq === totalChunks - 1 &&
-        (fileTransferState._lastSentAck ?? -1) < lastSeq;
+    const atTail = totalChunks > 0 && lastSeq === totalChunks - 1;
+    // 末片 ACK 可能丢失：不再只允许发一次，周期性重复 done 直到发送端确认收尾
+    const finished = atTail && (fileTransferState._lastSentAck ?? -1) < lastSeq;
+    const tailRepeat = atTail && !finished &&
+        (now - (fileTransferState._lastFeedbackAt || 0) >= ACK_PROBE_INTERVAL);
     const interval = isInCall ? 160 : ACK_FEEDBACK_MS;
     const advanced = lastSeq - (fileTransferState._lastSentAck ?? -1);
     // 累计推进较多时立即 ACK，避免固定 60ms 节流限制高带宽链路
     const quickAck = advanced >= MAX_QUICK_ACK_CHUNKS;
-    if (!force && !finished && !quickAck && !missing &&
+    if (!force && !finished && !tailRepeat && !quickAck && !missing &&
         now - (fileTransferState._lastFeedbackAt || 0) < interval) return;
     const gaps = missing || _collectMissingSeqs(MAX_NACK_SEQS);
-    if (!force && !finished && !quickAck && gaps.length === 0 && advanced < 1) return;
+    if (!force && !finished && !tailRepeat && !quickAck && gaps.length === 0 && advanced < 1) return;
     fileTransferState._lastFeedbackAt = now;
-    if (_sendCtrl({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: finished, transferId: fileTransferState._transferId })) {
+    if (_sendCtrl({ type: 'chunk-ack-batch', lastSeq, missing: gaps, done: atTail, transferId: fileTransferState._transferId })) {
         fileTransferState._lastSentAck = lastSeq;
     }
 }
@@ -3282,7 +3364,7 @@ async function handleFileComplete() {
     // 等待所有写盘任务落地，并补齐 ACK 已推进但尚未落盘的缓存分片
     await _flushPendingWrites();
     if (fileTransferState._writeFailed) {
-        _abortReceive('磁盘写入失败', true);
+        _abortReceive('磁盘写入失败', true, false, 'WRITE_ERROR');
         return;
     }
 
@@ -3292,9 +3374,9 @@ async function handleFileComplete() {
     const sizeMismatch = effectiveSize !== size;
     const countMismatch = info.chunks > 0 && fileTransferState.receivedCount !== info.chunks;
     if (sizeMismatch || countMismatch) {
-        addLog(`文件 ${name} 接收不完整 (${fileTransferState.receivedCount}/${info.chunks} 片, ${formatSize(fileTransferState.receivedSize)}/${formatSize(size)})`, 'error');
-        // 通知发送端，避免其一直等待落盘确认；保留续传点
-        _abortReceive('文件不完整', true, true);
+        addLog(`文件 ${name} 接收不完整 (${fileTransferState.receivedCount}/${info.chunks} 片, ${formatSize(fileTransferState.receivedSize)}/${formatSize(size)}, 已收 ${fileTransferState.receivedSize} B / 落盘 ${effectiveSize} B / 应为 ${size} B)`, 'error');
+        // 已确认状态本身不一致时不能再保留续传点，否则每次重试都从同一个坏点继续
+        _abortReceive('文件不完整', true, false, 'INCOMPLETE');
         fileTransferState.receiving = false;
         fileTransferState.receivedCount = 0;
         fileTransferState.receivedSize = 0;
@@ -3359,7 +3441,7 @@ async function handleFileComplete() {
     }
 
     if (!persisted) {
-        _abortReceive('文件写入失败', true);
+        _abortReceive('文件写入失败', true, false, 'WRITE_ERROR');
         return;
     }
 
@@ -3383,6 +3465,7 @@ async function handleFileComplete() {
     updateReceiveHistory();
 
     fileTransferState.receiving = false;
+    _stopFileErrorRetry();
     if (fileTransferState._flushTimer) {
         clearInterval(fileTransferState._flushTimer);
         fileTransferState._flushTimer = null;

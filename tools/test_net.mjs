@@ -163,6 +163,7 @@ const transferSetup = `
 const MAX_CHUNK_RETRIES = 10;
 const MAX_NACK_SEQS = 32;
 const ACK_FEEDBACK_MS = 60;
+const ACK_PROBE_INTERVAL = 2000;
 const MAX_QUICK_ACK_CHUNKS = 16;
 const CHECKPOINT_BYTES = 16 * 1024 * 1024;
 let _checkpointing = false;
@@ -355,6 +356,18 @@ X._sendChunkFeedback(false);
 const advanceAck = X.acks[X.acks.length - 1];
 assert.ok(advanceAck, '累计 ACK 前进 2 片必须发送确认');
 assert.strictEqual(advanceAck.lastSeq, 131);
+
+// 末片 done ACK 丢失后必须能重复补发，否则发送端会永远停在 98%
+X.fileTransferState.fileInfo = { chunks: 10 };
+X.fileTransferState._lastCumulAck = 9;
+X.fileTransferState._lastSentAck = 9;
+X.fileTransferState._lastFeedbackAt = 0;
+transferSandbox.__sent.length = 0;
+X._sendChunkFeedback(true);
+const doneAck = X.acks[X.acks.length - 1];
+assert.ok(doneAck, '末片必须重新发送 ACK');
+assert.strictEqual(doneAck.lastSeq, 9);
+assert.strictEqual(doneAck.done, true, '末片 ACK 即使已发过一次也必须带 done:true');
 
 // 收到 NACK 属于明确反馈，必须清零静默失败计数
 X.sendWindow.set(0, { data: new Uint8Array([0]), silentRetries: 5, lastNackAt: 0, nackResends: 0, timer: null });
