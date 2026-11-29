@@ -10,8 +10,8 @@ android {
         applicationId = "com.p2pchat.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.3.5"
+        versionCode = 15
+        versionName = "1.3.6"
     }
 
     buildTypes {

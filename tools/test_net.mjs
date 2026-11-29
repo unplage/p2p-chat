@@ -299,7 +299,7 @@ const transferFns = [
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
     'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow', 'adjustChunkSize',
     '_queueWrite', '_writeChunkData', '_queueChunkWrite', '_flushPendingWrites',
-    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle'
+    'handleFileChunk', 'fileIdOf', 'computeFileId', '_feedbackIntervalMs', '_adaptWindowByRate', '_handleAckBatch', '_resendThrottle', '_alignChunks'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -308,7 +308,7 @@ const transferHarness = [
     ...transferFns,
     `globalThis.__x = {
     sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate,
+    _acceptTransferMsg, _handleAckBatch, _feedbackIntervalMs, _adaptWindowByRate, _alignChunks,
     tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf, computeFileId,
     _failTransfer, _flushPendingWrites, updateTransferWindow,
     get windowSize() { return windowSize; },
@@ -513,6 +513,46 @@ X._handleAckBatch({ type: 'chunk-ack-batch', lastSeq: 6, missing: [7] });
 assert.ok(X._packetLossRate <= lossAfterFirst, '同一缺口重复上报不得放大丢包率');
 
 console.log('✓ SACK 选择确认 / 反馈节奏自适应 / 窗口探测 / 丢包统计去重');
+
+// ---- 分片边界必须恒为 seq*chunkSize：流式读取长度任意，错位会让续传产生永久字节空洞 ----
+{
+    const CS = 16000;
+    const FILE = new Uint8Array(1176774); // 与线上案例一致：74 片，末片 8774
+    for (let i = 0; i < FILE.length; i++) FILE[i] = i & 0xff;
+    const reads = []; // 模拟任意长度的流式读取（含非 chunkSize 倍数的中间读取）
+    let pos = 0;
+    let seed = 42;
+    while (pos < FILE.length) {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        const n = Math.min(FILE.length - pos, 1 + (seed % 70000));
+        reads.push(FILE.subarray(pos, pos + n));
+        pos += n;
+    }
+    let carry = new Uint8Array(0);
+    const parts = [];
+    for (const raw of reads) {
+        const r = X._alignChunks(carry, raw, CS);
+        carry = r.carry;
+        parts.push(...r.chunks);
+    }
+    if (carry.length) parts.push(carry); // 文件尾余量作为最后一片
+    assert.strictEqual(parts.length, 74, `应切成 74 片，实际 ${parts.length}`);
+    for (let i = 0; i < parts.length - 1; i++) {
+        assert.strictEqual(parts[i].length, CS, `第 ${i} 片必须满片，实际 ${parts[i].length}`);
+    }
+    const joined = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+    let off = 0;
+    for (const p of parts) { joined.set(p, off); off += p.length; }
+    assert.strictEqual(joined.length, FILE.length, '拼接后总字节必须等于文件大小');
+    assert.ok(joined.every((b, i) => b === FILE[i]), '拼接内容必须与原文件逐字节一致');
+    // 边界断言：第 i 片必须恰好覆盖 [i*chunkSize, (i+1)*chunkSize)
+    let expect = 0;
+    for (const p of parts) {
+        assert.strictEqual(p.length, Math.min(CS, FILE.length - expect), `片起始偏移 ${expect} 必须对齐`);
+        expect += p.length;
+    }
+    console.log('✓ 分片边界恒对齐（任意长度流读取 / 续传重读不会产生字节空洞）');
+}
 
 // ---- 可控定时器：重放真实 NACK 风暴 / 重复分片 / 落盘校验 ----
 let clock = 0, timerId = 0;

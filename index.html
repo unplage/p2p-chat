@@ -431,6 +431,25 @@ function _resendThrottle() {
     return Math.max(120, Math.min(1000, Math.round(_transferRtt * 2000)));
 }
 
+// 流式读取的返回长度是任意的，若直接按 chunkSize 切，分片边界会落在"读取边界"上。
+// 续传时 resendFrom 却按 seq*chunkSize 对齐重读，两者错位会造成永久字节空洞
+// （74/74 片全到但总字节数不足 → 误判"文件不完整"）。必须用 carry 保证边界恒对齐。
+function _alignChunks(carry, raw, chunkSize) {
+    let buf = raw;
+    if (carry && carry.length) {
+        buf = new Uint8Array(carry.length + raw.length);
+        buf.set(carry, 0);
+        buf.set(raw, carry.length);
+    }
+    const chunks = [];
+    let off = 0;
+    while (buf.length - off >= chunkSize) {
+        chunks.push(buf.slice(off, off + chunkSize));
+        off += chunkSize;
+    }
+    return { chunks, carry: off < buf.length ? buf.slice(off) : new Uint8Array(0) };
+}
+
 // 批量发送队列相关变量
 let fileQueue = [];            // 待发送文件队列 [{ file, name, size }]
 let isFileSendingActive = false; // 是否正在发送队列中的文件
@@ -1979,6 +1998,7 @@ async function resendFrom(seq) {
     if (startOffset >= file.size) return;
     const reader = file.slice(startOffset, file.size).stream().getReader();
     let index = seq;
+    let readCarry = new Uint8Array(0);
     try {
         while (fileTransferState.sending && index < totalChunks && index < seq + windowSize) {
             while (fileTransferState.sending && (sendWindow.size >= windowSize || isBackpressured())) {
@@ -1988,15 +2008,19 @@ async function resendFrom(seq) {
             const { done, value } = await reader.read();
             if (done) break;
             const raw = value.buffer ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : value;
-            for (let off = 0; off < raw.length && index < totalChunks && index < seq + windowSize; off += chunkSize) {
-                if (seen.has(index)) { index++; continue; }
-                const data = new Uint8Array(raw.slice(off, Math.min(off + chunkSize, raw.length)));
-                if (!_sendChunkWithData(index, data)) break;
-                sendWindow.set(index, {
-                    data, silentRetries: 0, lastNackAt: 0, nackResends: 0,
-                    timer: setTimeout(() => tryResendChunk(index), _rto)
-                });
-                seen.add(index);
+            // 与 readMore 相同的对齐切片：保证同一 seq 在两处读到的字节区间完全一致
+            const aligned = _alignChunks(readCarry, raw, chunkSize);
+            readCarry = aligned.carry;
+            for (const data of aligned.chunks) {
+                if (index >= totalChunks || index >= seq + windowSize) break;
+                if (!seen.has(index)) {
+                    if (!_sendChunkWithData(index, data)) break;
+                    sendWindow.set(index, {
+                        data, silentRetries: 0, lastNackAt: 0, nackResends: 0,
+                        timer: setTimeout(() => tryResendChunk(index), _rto)
+                    });
+                    seen.add(index);
+                }
                 index++;
             }
         }
@@ -2169,17 +2193,26 @@ function sendFileViaP2P(entry) {
             let tailProbeAt = 0;
             const reader = file.slice(startSeq * chunkSize).stream().getReader();
             let fileDone = false;
+            let readCarry = new Uint8Array(0); // 不足一片的尾巴，留给下一次读取拼接
 
             async function readMore() {
                 // 限制预读内存（约 2MB），同时允许窗口继续填满
                 const readAhead = Math.min(windowSize * 2, 128);
                 while (_pendingChunks.length < readAhead && !fileDone) {
                     const { done, value } = await reader.read();
-                    if (done) { fileDone = true; break; }
+                    if (done) {
+                        fileDone = true;
+                        if (readCarry.length) {
+                            _pendingChunks.push({ seq: nextSendSeq++, data: readCarry });
+                            readCarry = new Uint8Array(0);
+                        }
+                        break;
+                    }
                     const raw = value.buffer ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : value;
-                    for (let off = 0; off < raw.length; off += chunkSize) {
-                        const end = Math.min(off + chunkSize, raw.length);
-                        _pendingChunks.push({ seq: nextSendSeq++, data: new Uint8Array(raw.slice(off, end)) });
+                    const aligned = _alignChunks(readCarry, raw, chunkSize);
+                    readCarry = aligned.carry;
+                    for (const data of aligned.chunks) {
+                        _pendingChunks.push({ seq: nextSendSeq++, data });
                     }
                 }
             }
