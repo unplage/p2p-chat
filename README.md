@@ -30,7 +30,6 @@
 | `icons/` | PWA 图标（192/512 any + maskable、apple-touch-icon、favicon） |
 | `tools/make_icons.py` | 图标生成脚本（`python3 tools/make_icons.py`，需 cairosvg + Pillow） |
 | `tools/test_net.mjs` | 离线自检（`node tools/test_net.mjs`）：ABR 决策 + 二进制帧协议 |
-| `clear.html` | 一键清除 PWA 缓存 / IndexedDB |
 | `android/` | Android WebView 包装层（Gradle 工程，音频路由/网络回调/大文件落盘） |
 
 ## 快速开始

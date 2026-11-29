@@ -8,7 +8,7 @@ Pure static PWA — no build tools, no `package.json`, no lockfile, no CI. (A ro
 python3 -m http.server 8080
 ```
 
-No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `clear.html` to purge caches/IndexedDB/localStorage.
+No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Before syncing any web-asset change, bump `CACHE_VERSION` in `sw.js` and keep its `android/app/src/main/assets/` copy in sync.
 
 ## Architecture
 
@@ -18,7 +18,6 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 | `net.js` | Network module: getStats sampling, voice-first ABR, ICE black-hole recovery, signaling/TURN settings, `NetUI` panel |
 | `peerjs.min.js` | Local PeerJS 1.5.2 copy (no CDN dependency) |
 | `sw.js` | SW: network-first HTML, cache-first static assets; dynamic BASE_PATH from URL |
-| `clear.html` | PWA cleanup — auto-detects path, cleans related caches/IndexedDB/localStorage |
 | `manifest.json` | PWA manifest (scope `/p2p-chat/`, standalone) |
 | `tools/test_net.mjs` | `node tools/test_net.mjs` — ABR decision + binary frame protocol checks |
 | `android/` | Android WebView wrapper (Gradle project): audio route, network callback, streaming file save |
@@ -41,7 +40,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 
 ## Release checklist
 
-1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` (currently `v22`) and keep `net.js` + `assets/net.js` in sync
+1. Bump SW cache version in `sw.js` and `android/app/src/main/assets/sw.js` before syncing any web-asset change (currently `v22`) and keep `net.js` + `assets/net.js` in sync
 2. Update `versionCode` + `versionName` in `android/app/build.gradle.kts` (currently 11 / 1.3.2)
 3. Build APK: `./gradlew assembleDebug` (from `android/`)
 4. `git tag -a v<version> -m "<message>"` and push
@@ -53,5 +52,5 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Open `c
 - `android/app/src/main/assets/` is a copy of the web files — after editing `index.html`/`net.js`/`sw.js`, re-copy them, keeping `index.html` CRLF.
 - `net.js` is loaded before the inline script; it must stay before it or `Net.peerOptions()` at `index.html` top level fails.
 - Run `node tools/test_net.mjs` after touching ABR/frame code.
-- `clear.html` uses keyword matching to find related cache/DB entries — if custom IndexedDB names are added, add them to `CUSTOM_KEYWORDS` in `clear.html:144` (currently includes `p2p.net.settings.v1` and `p2p.partials.v1` for net.js settings / resume DB).
+- Every sync that changes web assets must bump `CACHE_VERSION` in `sw.js` (web + `android/app/src/main/assets/sw.js`); otherwise existing PWA clients keep serving stale cached files even after the code is pushed.
 - `sw.js` static-asset fallback returns a throwing script (not empty 408) when offline+uncached, so missing JS fails loudly in console.
