@@ -72,13 +72,16 @@ r = decideTier({ ...baseInput, audioLoss: 0.5, totalLoss: 0.5, rtt: 1, bandwidth
 assert.strictEqual(r.tier, 0);
 
 // 档位上限计算
-assert.strictEqual(tierCapByBandwidth(null, 2000000), VIDEO_TIERS.length - 1);
+// 无 availableOutgoingBitrate（WebKit/Gecko 常缺）时必须封顶，不能盲开最高档
+const UNKNOWN_BANDWIDTH_TIER_CAP = 5;
+assert.strictEqual(tierCapByBandwidth(null, 2000000), UNKNOWN_BANDWIDTH_TIER_CAP);
+assert.strictEqual(tierCapByBandwidth(20000000, 2500000), VIDEO_TIERS.length - 1);
 assert.ok(tierCapByBandwidth(300000, 2500000) <= 3);
 // 蜂窝/省流量上限必须在所有路径生效，不能只作用于初始档位
 assert.strictEqual(tierCapByBandwidth(null, 2000000, { cellular: true }), 3);
 assert.strictEqual(tierCapByBandwidth(20000000, 2500000, { dataSaver: true }), 3);
 assert.strictEqual(tierCapByBandwidth(null, 2000000, { saveData: true }), 3);
-assert.strictEqual(tierCapByBandwidth(null, 2000000, { cellular: false, dataSaver: false }), VIDEO_TIERS.length - 1);
+assert.strictEqual(tierCapByBandwidth(null, 2000000, { cellular: false, dataSaver: false }), UNKNOWN_BANDWIDTH_TIER_CAP);
 assert.strictEqual(VIDEO_TIERS[0].bitrate, 60000);
 assert.ok(VIDEO_TIERS.every(t => t.scale >= 1 && t.fps >= 10));
 assert.ok(AUDIO_TIERS.includes(48000));
@@ -157,23 +160,34 @@ console.log('✓ 二进制帧协议往返 / 旧格式兼容');
 
 // ---- 文件传输：缺口检测与重传计数（防止分片 0 重传风暴） ----
 const transferSetup = `
-const MAX_CHUNK_RETRIES = 6;
+const MAX_CHUNK_RETRIES = 10;
 const MAX_NACK_SEQS = 32;
 const ACK_FEEDBACK_MS = 60;
-const MIN_WINDOW = 8;
+const MAX_QUICK_ACK_CHUNKS = 16;
+const CHECKPOINT_BYTES = 16 * 1024 * 1024;
+let _checkpointing = false;
+let _lastCheckpointBytes = 0;
+let _partialMapPending = [];
+function _checkpointStream() { return Promise.resolve(false); }
+function _flushMapPendingChunks() { _partialMapPending = []; return Promise.resolve(); }
+function _persistPartial() { return Promise.resolve(); }
+const MIN_WINDOW = 16;
 const MAX_WINDOW = 64;
 const CHUNK_SIZE = 16000;
 let sendWindow = new Map();
+let sendTimeMap = new Map();
 let fileTransferState = {
     sending: true, receiving: true, receivedChunks: new Map(),
-    _lastCumulAck: -1, _lastSentAck: -1, _lastChunkSeq: -1, _lastFeedbackAt: 0,
+    _lastCumulAck: -1, _lastSentAck: -1, _lastChunkSeq: -1, _lastFeedbackAt: 0, _maxSeenSeq: -1,
     _chunkSize: 16000, _transferId: 0, _nackAt: 0, _nextStreamSeq: 0,
+    _lastAckAdvanceAt: 0,
     receivedCount: 0, receivedSize: 0,
     useStream: false, useAndroidStream: false, writable: null, _opfsName: null,
     _writeChain: null, _pendingWrites: 0, _writeFailed: false, _writtenSize: 0,
     fileInfo: { chunks: 20 }
 };
 let conn = { open: true, send(m) { globalThis.__sent.push(typeof m === 'string' ? JSON.parse(m) : m); } };
+function _sendCtrl(obj) { conn.send(JSON.stringify(obj)); return true; }
 let isConnected = true;
 let isInCall = false;
 let _rto = 1200;
@@ -185,7 +199,16 @@ let _activeTransfer = null;
 let _pendingChunks = [];
 let _windowWaiters = [];
 let _lastAckedSeq = -1;
+let _lastAckedSeqForDup = -1;
+let _dupAckCount = 0;
+let _fastRetransmitThreshold = 3;
 let sentAckSize = 0;
+let _frameTransferId = 1;
+let _bwEstimate = 0;
+let _bwSamples = [];
+let _rttMin = 0;
+let _packetLossRate = 0;
+const BW_SAMPLE_WINDOW = 10;
 function addLog() {}
 function buildChunkPacket(seq, data) { return { seq, data }; }
 function updateReceiveProgress() {}
@@ -195,6 +218,7 @@ let lastUIUpdate = 0;
 const UI_UPDATE_INTERVAL = 100;
 const MAX_PARTIAL_CHUNKS = 2048;
 const MAX_PENDING_WRITES = 64;
+const _fileIdSalts = new WeakMap();
 const FRAME_FLAG_TRANSFER = 0x80;
 function sanitizeName(n) { return n; }
 function uint8ArrayToBase64() { return ''; }
@@ -204,13 +228,66 @@ function _abortReceive() {
     fileTransferState._pendingWrites = 0;
     fileTransferState._writeFailed = false;
 }
+function _cleanupTransferTimers() {
+    for (const entry of sendWindow.values()) {
+        clearTimeout(entry.timer);
+        clearTimeout(entry.resendTimer);
+    }
+    sendTimeMap.clear();
+    wakeWindowWaiters();
+}
+function _cleanupSendState(notifyPeer = true, reason = '清理传输资源', code = 'FAILED') {
+    if (fileTransferState.sending) {
+        fileTransferState.sending = false;
+        _cleanupTransferTimers();
+        sendWindow.clear();
+        _pendingChunks = [];
+        _activeTransfer = null;
+        if (_rejectSend) { _rejectSend(new Error(reason)); _rejectSend = null; }
+    }
+    if (fileTransferState.receiving) {
+        fileTransferState.receiving = false;
+        if (fileTransferState._feedbackTimer) {
+            clearInterval(fileTransferState._feedbackTimer);
+            fileTransferState._feedbackTimer = null;
+        }
+        if (fileTransferState._flushTimer) {
+            clearInterval(fileTransferState._flushTimer);
+            fileTransferState._flushTimer = null;
+        }
+        if (fileTransferState._tempFiles && fileTransferState._tempFiles.length > 0) {
+            fileTransferState._tempFiles = null;
+        }
+        if (fileTransferState.useStream && fileTransferState.writable) {
+            fileTransferState.writable = null;
+        }
+        fileTransferState.useStream = false;
+        fileTransferState.useAndroidStream = false;
+        fileTransferState._opfsHandle = null;
+        fileTransferState._opfsName = null;
+        fileTransferState._writeChain = null;
+        fileTransferState._pendingWrites = 0;
+        fileTransferState._writeFailed = false;
+        fileTransferState._writtenSize = 0;
+        fileTransferState._lastFlushedSeq = null;
+        fileTransferState.receivedChunks = null;
+        fileTransferState.receivedCount = 0;
+        fileTransferState.receivedSize = 0;
+    }
+    _bwEstimate = 0;
+    _bwSamples = [];
+    _rttMin = 0;
+    _packetLossRate = 0;
+    _dupAckCount = 0;
+    _lastAckedSeqForDup = -1;
+}
 `;
 const transferFns = [
-    '_collectMissingSeqs', '_sendChunkFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
+    '_acceptTransferMsg', '_collectMissingSeqs', '_sendChunkFeedback', 'wakeWindowWaiters', 'waitForWindowSlot',
     '_sendChunkWithData', '_sendChunkNow', '_cleanupTransferTimers', '_failTransfer',
     'tryResendChunk', 'requestResend', 'isBackpressured', 'updateTransferWindow',
     '_queueWrite', '_writeChunkData', '_queueChunkWrite', '_flushPendingWrites',
-    'handleFileChunk', 'fileIdOf'
+    'handleFileChunk', 'fileIdOf', 'computeFileId'
 ].map(grab);
 const transferHarness = [
     crcTableSrc,
@@ -219,14 +296,15 @@ const transferHarness = [
     ...transferFns,
     `globalThis.__x = {
         sendWindow, fileTransferState, conn, _collectMissingSeqs, _sendChunkFeedback,
-    tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf,
+    _acceptTransferMsg,
+    tryResendChunk, requestResend, handleFileChunk, crc32, fileIdOf, computeFileId,
     _failTransfer, _flushPendingWrites,
     get silentRetries() { return sendWindow.get(0)?.silentRetries; },
         get acks() { return globalThis.__sent.filter(m => m.type === 'chunk-ack-batch'); }
     };`
 ].join('\n');
 const transferSandbox = {
-    console, Uint8Array, ArrayBuffer, DataView, Math, JSON, Date,
+    console, Uint8Array, ArrayBuffer, DataView, Math, JSON, Date, WeakMap,
     setTimeout: () => 1, clearTimeout: () => {},
     setInterval: () => 1, clearInterval: () => {},
     window: {}, __sent: []
@@ -238,6 +316,7 @@ const X = transferSandbox.__x;
 
 // 首片丢失：后续分片到达时，反馈必须明确指出缺口 0
 for (let i = 1; i <= 15; i++) X.fileTransferState.receivedChunks.set(i, new Uint8Array([i]));
+X.fileTransferState._maxSeenSeq = 15;
 assert.deepStrictEqual([...X._collectMissingSeqs(32)], [0]);
 X._sendChunkFeedback(true);
 const ack = X.acks[X.acks.length - 1];
@@ -247,7 +326,17 @@ assert.deepStrictEqual([...ack.missing], [0]);
 // 乱序空洞：累计已到 5，收到 7、9 → 缺口为 6、8
 X.fileTransferState.receivedChunks = new Map([[7, new Uint8Array([7])], [9, new Uint8Array([9])]]);
 X.fileTransferState._lastCumulAck = 5;
+X.fileTransferState._maxSeenSeq = 9;
 assert.deepStrictEqual([...X._collectMissingSeqs(32)], [6, 8]);
+
+// 缺口扫描必须只看累计确认点之后的有限窗口，避免大文件下 O(n log n)
+X.fileTransferState._lastCumulAck = 100000;
+X.fileTransferState._maxSeenSeq = 100500;
+X.fileTransferState.receivedChunks = new Map();
+for (let i = 100002; i <= 100500; i++) X.fileTransferState.receivedChunks.set(i, new Uint8Array([1]));
+const windowed = X._collectMissingSeqs(32);
+assert.strictEqual(windowed.length, 1, '只应报告最早的缺口');
+assert.strictEqual(windowed[0], 100001, '最早的缺口必须被点名');
 
 // NACK 洪泛不得累加失败计数，且同一分片只快速重传一次
 X.sendWindow.set(0, { data: new Uint8Array([0]), silentRetries: 0, lastNackAt: 0, nackResends: 0, timer: null });
@@ -255,9 +344,27 @@ for (let i = 0; i < 20; i++) X.requestResend(0, 120);
 assert.strictEqual(X.silentRetries, 0);
 assert.strictEqual(transferSandbox.__sent.filter(m => m.seq === 0 || (m.missing && m.missing.includes(0))).length >= 1, true);
 
+// 缺口补齐后累计 ACK 只前进 2 片也必须立刻确认，否则发送端会一直 RTO 到超限
+X.fileTransferState.receivedChunks = new Map();
+X.fileTransferState.fileInfo = { chunks: 200 };
+X.fileTransferState._lastCumulAck = 131;
+X.fileTransferState._lastSentAck = 129;
+X.fileTransferState._lastFeedbackAt = 0;
+transferSandbox.__sent.length = 0;
+X._sendChunkFeedback(false);
+const advanceAck = X.acks[X.acks.length - 1];
+assert.ok(advanceAck, '累计 ACK 前进 2 片必须发送确认');
+assert.strictEqual(advanceAck.lastSeq, 131);
+
+// 收到 NACK 属于明确反馈，必须清零静默失败计数
+X.sendWindow.set(0, { data: new Uint8Array([0]), silentRetries: 5, lastNackAt: 0, nackResends: 0, timer: null });
+X.requestResend(0, 0);
+assert.strictEqual(X.silentRetries, 0);
+
 // 只有持续静默超时才计入失败次数，超过上限统一失败
-for (let i = 0; i < 6; i++) X.tryResendChunk(0);
-assert.strictEqual(X.silentRetries, 6);
+X.sendWindow.set(0, { data: new Uint8Array([0]), silentRetries: 0, lastNackAt: 0, nackResends: 0, timer: null });
+for (let i = 0; i < 10; i++) X.tryResendChunk(0);
+assert.strictEqual(X.silentRetries, 10);
 assert.strictEqual(X.fileTransferState.sending, true);
 X.tryResendChunk(0);
 assert.strictEqual(X.fileTransferState.sending, false);
@@ -265,11 +372,15 @@ assert.strictEqual(X.sendWindow.size, 0);
 
 // 端到端：首片丢失 → 缺口反馈 → 发送端补发 → 累计 ACK 推进到最后一片
 X.fileTransferState.sending = true;
+X.fileTransferState.receiving = true;  // 前一个测试可能已设为 false
+X.fileTransferState._writeFailed = false;
 X.fileTransferState.receivedChunks = new Map();
 X.fileTransferState._lastCumulAck = -1;
+X.fileTransferState._maxSeenSeq = -1;
 X.fileTransferState._lastSentAck = -1;
 X.fileTransferState._lastFeedbackAt = 0;
 X.fileTransferState._nackAt = 0;
+X.fileTransferState._lastAckAdvanceAt = 0;
 X.fileTransferState.receivedCount = 0;
 X.fileTransferState.receivedSize = 0;
 X.fileTransferState.fileInfo = { chunks: 5 };
@@ -356,6 +467,21 @@ assert.strictEqual(written.length, 2, '已确认的缓存分片必须补写落�
 assert.strictEqual(Y.fileTransferState._writtenSize, 5, '落盘字节按实际写入统计');
 assert.strictEqual(Y.fileTransferState.receivedChunks.size, 0);
 
+// 写盘队列满时不得永久丢片：队列释放后必须补写剩余分片
+Y.fileTransferState.useStream = true;
+Y.fileTransferState.receivedChunks = new Map([[1, new Uint8Array([7, 8])], [2, new Uint8Array([9])]]);
+Y.fileTransferState._lastCumulAck = 2;
+Y.fileTransferState._nextStreamSeq = 1;
+Y.fileTransferState._writtenSize = 0;
+Y.fileTransferState._writeFailed = false;
+Y.fileTransferState._pendingWrites = 64;
+Y.fileTransferState._writeChain = Promise.resolve().finally(() => { Y.fileTransferState._pendingWrites = 0; });
+const writtenAfterDrain = [];
+Y.fileTransferState.writable = { write(b) { writtenAfterDrain.push(b); return Promise.resolve(); } };
+await Y._flushPendingWrites();
+assert.strictEqual(writtenAfterDrain.length, 2, '写盘背压释放后应补齐剩余分片');
+assert.strictEqual(Y.fileTransferState.receivedChunks.size, 0);
+
 Y.fileTransferState.sending = true;
 Y.sendWindow.set(0, { data: new Uint8Array([0]), silentRetries: 0, lastNackAt: 0, nackResends: 0, timer: null });
 timedSandbox.__sent.length = 0;
@@ -401,25 +527,111 @@ assert.strictEqual(transferSandbox.__sent.length, 0);
 const fakeFile = { name: 'a.bin', size: 1000, lastModified: 123 };
 assert.notStrictEqual(X.fileIdOf(fakeFile, 16000), X.fileIdOf(fakeFile, 8000));
 assert.strictEqual(X.fileIdOf(fakeFile, 16000), X.fileIdOf(fakeFile, 16000));
-console.log('✓ transferId 隔离 / fileId 含分片大小');
+assert.notStrictEqual(X.fileIdOf(fakeFile, 16000), X.fileIdOf({ ...fakeFile }, 16000), '同元数据不同文件不得共用续传点');
 
-// ---- ICE 重启必须真正触发 SDP 重协商（PeerJS 1.5.2 不会自动重协商） ----
-const iceSandbox = { console, window: {} };
+// 稳定内容指纹：同一内容重复计算一致（可跨刷新续传），内容变化必须不同
+if (typeof File !== 'undefined') {
+    const mk = fill => new File([new Uint8Array(200000).fill(fill)], 'stable.bin', { lastModified: 123, type: 'application/octet-stream' });
+    const idA = await X.computeFileId(mk(7), 16000);
+    const idB = await X.computeFileId(mk(7), 16000);
+    const idC = await X.computeFileId(mk(8), 16000);
+    assert.strictEqual(idA, idB, '同一文件重复计算必须稳定');
+    assert.notStrictEqual(idA, idC, '内容变化必须产生不同指纹');
+    assert.notStrictEqual(idA, await X.computeFileId(mk(7), 8000), '分片大小不同必须不同指纹');
+}
+
+// 控制消息按 transferId 隔离：接收端 ack 携带发送端 ID，反之亦然
+X.fileTransferState._transferId = 7;
+assert.strictEqual(X._acceptTransferMsg({ type: 'file-end', transferId: 7 }), true);
+assert.strictEqual(X._acceptTransferMsg({ type: 'file-end', transferId: 6 }), false);
+assert.strictEqual(X._acceptTransferMsg({ type: 'chunk-ack-batch', transferId: 1 }), true);
+assert.strictEqual(X._acceptTransferMsg({ type: 'chunk-ack-batch', transferId: 7 }), false);
+assert.strictEqual(X._acceptTransferMsg({ type: 'file-end' }), true, '旧版无 transferId 需兼容');
+
+// Map 降级模式必须保留全部分片，不能触发仅用于流式模式的缓存上限
+X.fileTransferState.receiving = true;
+X.fileTransferState.useStream = false;
+X.fileTransferState.useAndroidStream = false;
+X.fileTransferState.fileInfo = { chunks: 3000 };
+X.fileTransferState.receivedChunks = new Map();
+X.fileTransferState._lastCumulAck = -1;
+X.fileTransferState._writeFailed = false;
+for (let i = 0; i < 2048; i++) X.fileTransferState.receivedChunks.set(i, new Uint8Array([0]));
+const lateData = new Uint8Array([42]);
+X.handleFileChunk({ seq: 2999, crc: X.crc32(lateData), data: lateData });
+assert.strictEqual(X.fileTransferState.receivedChunks.has(2999), true, 'Map 降级模式不得丢弃超限分片');
+
+// 背压期间 NACK 不得立即重传，避免重传风暴
+X.conn.dataChannel = { bufferedAmount: 5 * 1024 * 1024 };
+X.sendWindow.set(5, { data: new Uint8Array([5]), silentRetries: 3, lastNackAt: 0, nackResends: 0, timer: null });
+transferSandbox.__sent.length = 0;
+X.requestResend(5, 0);
+assert.strictEqual(transferSandbox.__sent.length, 0, '背压期间应排队而非立即重传');
+X.conn.dataChannel = null;
+console.log('✓ transferId 控制消息 / fileId 盐 / Map 降级缓存 / 背压 NACK');
+
+// ---- ICE 重协商：必须经数据通道交换 SDP，且只由一方发起 ----
+const iceSent = [];
+const iceSandbox = {
+    console, window: {}, setTimeout, clearTimeout,
+    peer: { id: 'aaa' }, conn: { peer: 'bbb', open: true },
+    currentCall: { _pc: null }, _iceBusy: false, _iceGen: 0, _iceRequestAt: 0,
+    sent: iceSent,
+    _sendSignal(obj) { iceSent.push(obj); return true; },
+    addLog() {}
+};
 iceSandbox.globalThis = iceSandbox;
 vm.createContext(iceSandbox);
-vm.runInContext(grab('restartIceWithRenegotiation') +
-    '\nglobalThis.__restart = restartIceWithRenegotiation;', iceSandbox);
-const doRestart = iceSandbox.__restart;
-let offerCount = 0;
-const pcMock = { signalingState: 'stable', restartIce() { this.restarted = true; } };
-const callMock = { _negotiator: { _makeOffer() { offerCount++; } } };
-assert.strictEqual(doRestart(pcMock, callMock), true);
-assert.strictEqual(pcMock.restarted, true, '必须调用 restartIce');
-assert.strictEqual(offerCount, 1, '必须主动生成新 offer，否则 ICE 重启只是空操作');
-const busyPc = { signalingState: 'have-local-offer', restartIce() { this.restarted = true; } };
-assert.strictEqual(doRestart(busyPc, callMock), false);
-assert.strictEqual(offerCount, 1, '非 stable 状态不得重协商');
-assert.strictEqual(busyPc.restarted, undefined);
-console.log('✓ ICE 重启触发真实 SDP 重协商');
+vm.runInContext([
+    'let peer = globalThis.peer, conn = globalThis.conn, currentCall = globalThis.currentCall;',
+    'let _iceBusy = globalThis._iceBusy, _iceGen = globalThis._iceGen, _iceRequestAt = globalThis._iceRequestAt;',
+    ...['_isIceRestartOwner', '_requestIceRestart', 'doIceRestart', 'acceptIceOffer', 'acceptIceAnswer'].map(grab),
+    `globalThis.__ice = { _isIceRestartOwner, _requestIceRestart, doIceRestart, acceptIceOffer, acceptIceAnswer,
+        get gen() { return _iceGen; }, get busy() { return _iceBusy; } };`
+].join('\n'), iceSandbox);
+const ICE = iceSandbox.__ice;
+assert.strictEqual(ICE._isIceRestartOwner(), true, '低 ID 方负责发起，避免双方同时 offer');
+iceSandbox.peer.id = 'zzz';
+assert.strictEqual(ICE._isIceRestartOwner(), false);
+iceSandbox.peer.id = 'aaa';
+
+const icePc = {
+    signalingState: 'stable', restarted: false,
+    restartIce() { this.restarted = true; },
+    async createOffer() { return { sdp: 'offer-1' }; },
+    async setLocalDescription(d) { this.local = d; },
+    async setRemoteDescription(d) { this.remote = d; },
+    async createAnswer() { return { sdp: 'answer-1' }; }
+};
+iceSandbox.currentCall._pc = icePc;
+assert.strictEqual(await ICE.doIceRestart('测试'), true);
+assert.strictEqual(icePc.restarted, true, '必须调用 restartIce');
+assert.strictEqual(iceSandbox.sent.at(-1).type, 'ice-offer');
+assert.strictEqual(iceSandbox.sent.at(-1).gen, 1, '必须生成新代数用于丢弃过期应答');
+
+await ICE.acceptIceOffer({ sdp: 'offer-2', gen: 2 });
+assert.strictEqual(iceSandbox.sent.at(-1).type, 'ice-answer');
+assert.strictEqual(iceSandbox.sent.at(-1).gen, 2);
+const before = iceSandbox.sent.length;
+await ICE.acceptIceOffer({ sdp: 'stale', gen: 1 });
+assert.strictEqual(iceSandbox.sent.length, before, '过期 offer 必须丢弃');
+await ICE.acceptIceAnswer({ sdp: 'answer-2', gen: 2 });
+assert.strictEqual(icePc.remote.type, 'answer', 'answer 必须应用到现有 PC');
+assert.strictEqual(ICE.busy, false);
+console.log('✓ ICE 重协商经数据通道交换 SDP / 单一发起方 / 过期应答丢弃');
+
+// ---------- 整页语法与资源同步冒烟 ----------
+const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+const inlineScripts = [...indexHtml.matchAll(/<script(?![^>]*src)[^>]*>([\s\S]*?)<\/script>/gi)];
+assert.ok(inlineScripts.length > 0, '应存在内联脚本');
+for (const m of inlineScripts) new Function(m[1]); // 仅编译不执行，捕获语法错误
+console.log('✓ index.html 内联脚本可解析');
+
+for (const f of ['index.html', 'net.js', 'sw.js']) {
+    const root = fs.readFileSync(path.join(ROOT, f));
+    const asset = fs.readFileSync(path.join(ROOT, 'android/app/src/main/assets', f));
+    assert.ok(root.equals(asset), `android asset 未同步: ${f}`);
+}
+console.log('✓ Android assets 与 web 资源一致');
 
 console.log('\n全部自检通过 ✅');

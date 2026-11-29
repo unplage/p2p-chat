@@ -189,14 +189,23 @@
         lastBytesSent: 0,
         lastBytesRecv: 0,
         lastProgressTs: 0,
+        lastMediaSent: 0,
+        lastMediaRecv: 0,
+        lastMediaProgressTs: 0,
         sampling: false,
 
         start(pc) {
             this.stop();
             this.pc = pc;
+            this._gen = (this._gen || 0) + 1;
             this.prevOutbound = {};
             this.prevLost = {};
+            this.lastBytesSent = 0;
+            this.lastBytesRecv = 0;
             this.lastProgressTs = Date.now();
+            this.lastMediaSent = 0;
+            this.lastMediaRecv = 0;
+            this.lastMediaProgressTs = Date.now();
             this.timer = setInterval(() => this.sample(), STATS_INTERVAL);
         },
 
@@ -205,14 +214,30 @@
             this.timer = null;
             this.pc = null;
             this.snapshot = null;
+            this.sampling = false;
+            this._gen = (this._gen || 0) + 1;
+            this.lastBytesSent = 0;
+            this.lastBytesRecv = 0;
+            this.lastMediaSent = 0;
+            this.lastMediaRecv = 0;
         },
 
         async sample() {
             const pc = this.pc;
+            const gen = this._gen;
             if (!pc || this.sampling) return;
             this.sampling = true;
+            let timeoutHandle = null;
             try {
-                const report = await pc.getStats();
+                // getStats 在部分 WebView/省电模式下可能永不 resolve，加超时避免采样永久卡死
+                const report = await Promise.race([
+                    pc.getStats(),
+                    new Promise((_, reject) => {
+                        timeoutHandle = setTimeout(() => reject(new Error('getStats timeout')), STATS_INTERVAL * 5);
+                    })
+                ]);
+                // 采样期间通话可能已结束并开启新通话：丢弃过期数据，避免污染新 ABR/黑洞判定
+                if (gen !== this._gen || this.pc !== pc) return;
                 const now = Date.now();
                 const snap = {
                     ts: now,
@@ -222,7 +247,9 @@
                     audio: emptyMediaStats(),
                     video: emptyMediaStats(),
                     totalSent: 0,
-                    totalRecv: 0
+                    totalRecv: 0,
+                    mediaSent: 0,
+                    mediaRecv: 0
                 };
                 const candidates = {};
                 const outbound = {};
@@ -250,6 +277,7 @@
                     }
                     if (r.type === 'inbound-rtp') {
                         snap.totalRecv += r.bytesReceived || 0;
+                        snap.mediaRecv += r.bytesReceived || 0;
                         const kind = r.kind === 'audio' ? 'audio' : 'video';
                         if (snap[kind].loss == null && r.packetsLost != null && r.packetsReceived) {
                             snap[kind].loss = r.packetsLost / (r.packetsLost + r.packetsReceived);
@@ -272,6 +300,7 @@
                     const target = snap[kind];
                     target.bitrate += Math.max(0, (bytes - prev.bytes) * 8 / dt);
                     snap.totalSent += bytes;
+                    snap.mediaSent += bytes;
                     this.prevOutbound[id] = { bytes, packets, ts: now };
                     if (r.targetBitrate) target.targetBitrate = r.targetBitrate;
                     if (r.qualityLimitationReason) target.qualityLimited = r.qualityLimitationReason;
@@ -312,6 +341,12 @@
                     if (types.includes('relay')) snap.path = 'TURN 中继';
                     else if (types.every(t => t === 'host')) snap.path = '直连(局域网/公网)';
                     else snap.path = 'NAT 穿透';
+                    
+                    // P2: 记录 ICE 候选类型统计，用于连接质量分析
+                    snap.iceLocalType = local ? local.candidateType : 'unknown';
+                    snap.iceRemoteType = remote ? remote.candidateType : 'unknown';
+                    snap.iceProtocol = local ? (local.protocol || 'unknown') : 'unknown';
+                    snap.iceNetworkType = local ? (local.networkType || 'unknown') : 'unknown';
                 }
 
                 // 无收发检测（网络切换黑洞）
@@ -321,15 +356,23 @@
                     this.lastBytesRecv = snap.totalRecv;
                     this.lastProgressTs = now;
                 }
+                // 媒体进度单独统计：文件传输产生的数据通道字节不能掩盖媒体链路黑洞
+                const mediaMoved = snap.mediaSent !== this.lastMediaSent || snap.mediaRecv !== this.lastMediaRecv;
+                if (mediaMoved) {
+                    this.lastMediaSent = snap.mediaSent;
+                    this.lastMediaRecv = snap.mediaRecv;
+                    this.lastMediaProgressTs = now;
+                }
 
                 this.snapshot = snap;
                 if (ABR.active) ABR.onStats(snap);
-                NetworkWatch.onStats(snap, moved);
+                NetworkWatch.onStats(snap, mediaMoved);
                 UI.render(snap);
             } catch (e) {
                 console.warn('[Net] 统计采集失败', e);
             } finally {
-                this.sampling = false;
+                if (timeoutHandle) clearTimeout(timeoutHandle);
+                if (gen === this._gen) this.sampling = false;
             }
         }
     };
@@ -385,11 +428,18 @@
     }
 
     // 依据可用带宽计算允许的最高档位
+    // 无 availableOutgoingBitrate（WebKit/Gecko 常缺）时不能盲开最高档，否则弱网会直接打满
+    const UNKNOWN_BANDWIDTH_TIER_CAP = 5; // 720p@24 / 600kbps
     function tierCapByBandwidth(bandwidth, ceilingBitrate, opts) {
-        let cap = 0;
-        for (let i = 0; i < VIDEO_TIERS.length; i++) {
-            if (bandwidth && VIDEO_TIERS[i].bitrate > bandwidth * 0.7) break;
-            cap = i;
+        let cap;
+        if (bandwidth) {
+            cap = 0;
+            for (let i = 0; i < VIDEO_TIERS.length; i++) {
+                if (bandwidth && VIDEO_TIERS[i].bitrate > bandwidth * 0.7) break;
+                cap = i;
+            }
+        } else {
+            cap = UNKNOWN_BANDWIDTH_TIER_CAP;
         }
         if (ceilingBitrate) {
             let limited = 0;
@@ -405,10 +455,12 @@
 
     function initialTier() {
         const info = networkInfo();
-        return tierCapByBandwidth(null, settings.videoMaxBitrate, {
+        const cap = tierCapByBandwidth(null, settings.videoMaxBitrate, {
             cellular: info.cellular,
             dataSaver: settings.dataSaver || info.saveData
         });
+        // 起步保守：开局就按最高档发包会在弱网上先把链路打满，由 ABR 再逐级升到 cap
+        return Math.min(cap, 3);
     }
 
     const ABR = {
@@ -450,23 +502,25 @@
             const tier = this.currentTier();
             try {
                 if (this.videoSender) {
-                    const params = this.videoSender.getParameters();
-                    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-                    const enc = params.encodings[0];
-                    enc.maxBitrate = Math.min(tier.bitrate, settings.videoMaxBitrate);
-                    enc.scaleResolutionDownBy = tier.scale;
-                    enc.maxFramerate = tier.fps;
-                    if ('degradationPreference' in params) params.degradationPreference = 'balanced';
-                    await this.videoSender.setParameters(params);
+                    const bitrate = Math.min(tier.bitrate, settings.videoMaxBitrate);
+                    // 分级降级：WebKit/Gecko 可能拒绝 scaleResolutionDownBy 等字段，
+                    // 若一次性提交会连 maxBitrate 一起丢失，因此逐级回退
+                    await applySenderParams(this.videoSender, [
+                        (params, enc) => {
+                            enc.maxBitrate = bitrate;
+                            enc.scaleResolutionDownBy = tier.scale;
+                            enc.maxFramerate = tier.fps;
+                            if ('degradationPreference' in params) params.degradationPreference = 'balanced';
+                        },
+                        (params, enc) => { enc.maxBitrate = bitrate; }
+                    ]);
                 } else if (this.audioSender) {
-                    // 纯语音通话：按网络状况调整音频码率
                     const bitrate = AUDIO_TIERS[Math.min(Math.max(0, this.audioState.tier), AUDIO_TIERS.length - 1)];
-                    const params = this.audioSender.getParameters();
-                    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-                    params.encodings[0].maxBitrate = bitrate;
-                    await this.audioSender.setParameters(params);
+                    await applySenderParams(this.audioSender, [
+                        (params, enc) => { enc.maxBitrate = bitrate; }
+                    ]);
                 }
-                this.appliedTier = this.state.tier;
+                this.appliedTier = this.videoSender ? this.state.tier : this.audioState.tier;
             } catch (e) {
                 console.warn('[Net] 应用码率参数失败', e);
             }
@@ -491,9 +545,12 @@
                     actualRatio: null,
                     maxTier: AUDIO_TIERS.length - 1
                 }, this.audioState);
-                this.lastReason = '音频 ' + (AUDIO_TIERS[this.audioState.tier] / 1000) + 'kbps · ' + res.reason;
+                const audioBitrate = AUDIO_TIERS[this.audioState.tier];
+                this.lastReason = '音频 ' + (audioBitrate / 1000) + 'kbps · ' + res.reason;
                 if (res.dir !== 'hold') {
-                    this.apply().then(() => logTier('音频', res));
+                    this.apply().then(() => logTier('音频', res, {
+                        label: (audioBitrate / 1000) + 'kbps', bitrate: audioBitrate
+                    }));
                 }
                 return;
             }
@@ -522,8 +579,8 @@
         }
     };
 
-    function logTier(kind, res) {
-        const tier = currentTierSafe();
+    function logTier(kind, res, explicit) {
+        const tier = explicit || currentTierSafe();
         const msg = `📊 ${kind}码率调整(${res.dir === 'down' ? '↓降' : res.dir === 'up' ? '↑升' : '·'}): ${tier.label} ${Math.round(tier.bitrate / 1000)}kbps — ${res.reason}`;
         if (typeof global.addLog === 'function') global.addLog(msg, res.dir === 'down' ? 'warning' : 'system');
         else console.log(msg);
@@ -533,27 +590,46 @@
         return ABR.currentTier();
     }
 
+    // 分级设置发送端参数：某些浏览器会拒绝个别字段，逐级回退避免整次调用作废
+    async function applySenderParams(sender, mutators) {
+        if (!sender || typeof sender.setParameters !== 'function') return false;
+        for (const mutate of mutators) {
+            try {
+                const params = sender.getParameters();
+                if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+                mutate(params, params.encodings[0]);
+                await sender.setParameters(params);
+                return true;
+            } catch (e) {
+                console.warn('[Net] 设置发送端参数失败，尝试降级', e);
+            }
+        }
+        return false;
+    }
+
     // 设置发送端优先级：语音优先，视频让路
     async function applySenderPriority(pc) {
         const senders = pc.getSenders();
         for (const sender of senders) {
             const kind = sender.track && sender.track.kind;
             if (!kind) continue;
-            try {
-                const params = sender.getParameters();
-                if (!params.encodings || !params.encodings.length) params.encodings = [{}];
-                const enc = params.encodings[0];
-                if (kind === 'audio') {
-                    enc.maxBitrate = 48000;
-                    enc.priority = 'high';
-                    if ('networkPriority' in enc) enc.networkPriority = 'high';
-                } else {
-                    enc.priority = 'low';
-                    if ('networkPriority' in enc) enc.networkPriority = 'low';
-                }
-                await sender.setParameters(params);
-            } catch (e) {
-                console.warn('[Net] 设置发送端优先级失败(' + kind + ')', e);
+            if (kind === 'audio') {
+                // 码率上限是通用能力，优先级是 Chrome 扩展，二者分开设置
+                await applySenderParams(sender, [
+                    (params, enc) => {
+                        enc.maxBitrate = 48000;
+                        enc.priority = 'high';
+                        if ('networkPriority' in enc) enc.networkPriority = 'high';
+                    },
+                    (params, enc) => { enc.maxBitrate = 48000; }
+                ]);
+            } else {
+                await applySenderParams(sender, [
+                    (params, enc) => {
+                        enc.priority = 'low';
+                        if ('networkPriority' in enc) enc.networkPriority = 'low';
+                    }
+                ]);
             }
             // FEC / DTX 单独设置，避免部分浏览器因类型不支持导致整次调用失败
             if (kind === 'audio') {
@@ -593,10 +669,11 @@
             this.idleStreak = 0;
         },
 
-        onStats(snap, moved) {
+        onStats(snap, mediaMoved) {
             if (!this.pc) return;
-            if (moved) { this.idleStreak = 0; return; }
-            const idle = Date.now() - Stats.lastProgressTs;
+            if (mediaMoved) { this.idleStreak = 0; return; }
+            // 以媒体字节为判据：大文件传输的数据通道字节不能掩盖媒体链路黑洞
+            const idle = Date.now() - Stats.lastMediaProgressTs;
             // DTX 静音期本就没有媒体字节：纯语音放宽到 24s，并要求连续两个采样周期无收发
             const pureAudio = ABR.active && !ABR.videoSender;
             const threshold = pureAudio ? BLACKHOLE_MS * 3 : BLACKHOLE_MS;
@@ -615,9 +692,9 @@
             const pc = this.pc;
             let ok = false;
             if (typeof global.p2pRestartIce === 'function') {
-                ok = global.p2pRestartIce(pc, this.connection) === true;
-            }
-            if (!ok) {
+                // 页面侧实现已包含 restartIce + 主动重协商；失败不能再退化成"成功"的假日志
+                ok = global.p2pRestartIce(pc, this.connection, reason) === true;
+            } else {
                 try { pc.restartIce(); ok = true; } catch (e) { console.warn('[Net] ICE 重启失败', e); }
             }
             if (ok) {
@@ -675,6 +752,11 @@
                     return null;
                 }
             }
+            const bitrateRaw = Number(val('netMaxBitrate'));
+            if (!Number.isFinite(bitrateRaw) || bitrateRaw <= 0) {
+                alert('视频码率上限必须是正数（kbps）');
+                return null;
+            }
             return {
                 signaling: {
                     host: val('netSigHost') || DEFAULTS.signaling.host,
@@ -685,7 +767,7 @@
                 },
                 iceServers,
                 iceTransportPolicy: val('netIcePolicy') === 'relay' ? 'relay' : 'all',
-                videoMaxBitrate: Math.max(60000, (Number(val('netMaxBitrate')) || 2500) * 1000),
+                videoMaxBitrate: Math.max(60000, bitrateRaw * 1000),
                 dataSaver: chk('netDataSaver'),
                 showStats: chk('netShowStats')
             };
@@ -735,6 +817,12 @@
                 const rtt = snap.rtt != null ? Math.round(snap.rtt * 1000) + 'ms' : '—';
                 lines.push('连接路径：' + snap.path + '　RTT：' + rtt
                     + (snap.bandwidth ? '　可用带宽约 ' + Math.round(snap.bandwidth / 1000) + 'kbps' : ''));
+                // P2: ICE 候选类型显示
+                if (snap.iceLocalType) {
+                    lines.push('ICE本地：' + snap.iceLocalType + (snap.iceProtocol ? '/' + snap.iceProtocol : '')
+                        + '　远端：' + (snap.iceRemoteType || '—')
+                        + (snap.iceNetworkType ? '　网络：' + snap.iceNetworkType : ''));
+                }
                 lines.push('音频：' + fmtBitrate(snap.audio.bitrate)
                     + '　丢包 ' + fmtPct(snap.audio.loss)
                     + '　抖动 ' + fmtMs(snap.audio.jitter)

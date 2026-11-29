@@ -141,7 +141,8 @@
     // ==================== 配置区域 ====================
     const CONFIG = {
         // 可选：添加额外的匹配关键词,比如'voiceDB'
-        CUSTOM_KEYWORDS: [],
+        // net.js 的网络/信令设置写在 localStorage 的这个键下
+        CUSTOM_KEYWORDS: ['p2p.net.settings.v1', 'p2p.partials.v1', 'p2p.partials'],
         // 是否显示跳过的项目（调试用）
         SHOW_SKIPPED: true,
         // 严格模式：false = 更激进的匹配（推荐）
@@ -304,9 +305,8 @@
                     }
                 }
             } catch (e) {
-                // 尝试删除已知数据库
+                // 尝试删除已知数据库（只列本应用的，不能误删其他项目的库）
                 const knownDBs = [
-                    'WordLearnerDB',
                     PWA_NAME + 'DB',
                     PWA_NAME
                 ];
