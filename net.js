@@ -21,11 +21,12 @@
         iceServers: [
             { urls: 'stun:stun.l.google.com:19302' },
             { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-            { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-            { urls: 'turn:openrelay.metered.ca:5349', username: 'openrelayproject', credential: 'openrelayproject' },
-            { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-            { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
+            { urls: 'stun:stun.cloudflare.com:3478' },
+            { urls: 'stun:global.stun.twilio.com:3478' },
+            { urls: 'stun:freeturn.net:3478' },
+            { urls: 'turn:freeturn.net:3478', username: 'free', credential: 'free' },
+            { urls: 'turn:freeturn.net:3478?transport=tcp', username: 'free', credential: 'free' },
+            { urls: 'turns:freeturn.tel:5349', username: 'free', credential: 'free' }
         ],
         iceTransportPolicy: 'all',      // all | relay
         videoMaxBitrate: 2500000,       // 视频码率上限（bps）
@@ -57,6 +58,22 @@
     let settings = clone(DEFAULTS);
     let _loaded = false;
 
+    function isLegacyDefaultIce(list) {
+        if (!Array.isArray(list) || !list.length) return false;
+        let sawTurn = false;
+        for (const server of list) {
+            const urls = Array.isArray(server && server.urls) ? server.urls : [server && server.urls];
+            for (const url of urls) {
+                if (typeof url !== 'string') return false;
+                if (url === 'stun:stun.l.google.com:19302' || url === 'stun:stun1.l.google.com:19302') continue;
+                if (url.indexOf('openrelay.metered.ca') === -1) return false;
+                if (server.username !== 'openrelayproject' || server.credential !== 'openrelayproject') return false;
+                sawTurn = true;
+            }
+        }
+        return sawTurn;
+    }
+
     function loadSettings() {
         try {
             const raw = global.localStorage && global.localStorage.getItem(SETTINGS_KEY);
@@ -70,6 +87,9 @@
                     ? parsed.iceServers
                     : clone(DEFAULTS.iceServers)
             };
+            if (isLegacyDefaultIce(settings.iceServers)) {
+                settings.iceServers = clone(DEFAULTS.iceServers);
+            }
         } catch (e) {
             console.warn('[Net] 设置读取失败，使用默认值', e);
             settings = clone(DEFAULTS);

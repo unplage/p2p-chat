@@ -23,7 +23,7 @@ No build step. During dev **Hard Refresh** (Ctrl+F5) to bypass SW cache. Before 
 | `android/` | Android WebView wrapper (Gradle project): audio route, network callback, streaming file save |
 
 - **Only dependency**: `peerjs@1.5.2` from `https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js`
-- **Signaling**: `0.peerjs.com`, Google STUN + Metered Relay TURN — configurable at runtime via the `📶` badge (`net.js`, persisted in `localStorage` key `p2p.net.settings.v1`)
+- **Signaling**: `0.peerjs.com`, Google/Cloudflare/Twilio STUN + freeturn.net TURN (`free:free`) — configurable at runtime via the `📶` badge (`net.js`, persisted in `localStorage` key `p2p.net.settings.v1`)
 - **Room model**: shared room ID → creator gets fixed peer ID, joiner gets ephemeral ID and calls `peer.connect(roomId)`
 
 ## Implementation details

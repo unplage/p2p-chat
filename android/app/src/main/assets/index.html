@@ -291,6 +291,14 @@
                 <label class="net-lbl"><input type="checkbox" id="netSigSecure"> 使用 TLS（secure）</label>
                 <label class="net-lbl">TURN / STUN 服务器（JSON 数组：{urls, username, credential}）</label>
                 <textarea class="net-input" id="netIceServers" rows="8" spellcheck="false"></textarea>
+                <details style="margin:6px 0 2px">
+                    <summary style="font-size:11px;color:#8ab4f8;cursor:pointer">免费 TURN 示例（Xirsys / Metered）</summary>
+                    <p style="font-size:11px;color:#999;line-height:1.6;margin:6px 0 0">
+                        Xirsys（500MB/月，免信用卡）：注册后在控制台复制 ICE 配置，形如<br>
+                        <code>[{"urls":"turn:xxx.xirsys.com:80?transport=udp","username":"用户","credential":"密码"}]</code><br>
+                        Metered（500MB/月）：注册后用 API Key 调 <code>/api/v1/turn/credentials</code> 获取 iceServers
+                    </p>
+                </details>
                 <label class="net-lbl">ICE 传输策略</label>
                 <select class="net-input" id="netIcePolicy">
                     <option value="all">all（优先直连）</option>
@@ -304,7 +312,7 @@
                     <button class="btn btn-primary" onclick="NetUI.save()">保存</button>
                     <button class="btn btn-secondary" onclick="NetUI.reset()">恢复默认</button>
                 </div>
-                <p style="font-size:11px;color:#999;margin-top:10px">保存后需重新连接生效。公共 TURN 配额有限，可在有自建服务器时替换为专属 TURN。</p>
+                <p style="font-size:11px;color:#999;margin-top:10px">保存后需重新连接生效。默认已包含 freeturn 公共 TURN；Xirsys/Metered 免费额度更稳定，公共 TURN 也可在自建服务器时替换。</p>
             </div>
         </div>
     </div>
